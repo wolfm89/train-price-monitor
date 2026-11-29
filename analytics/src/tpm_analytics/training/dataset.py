@@ -15,6 +15,7 @@ import platform
 import resource
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -26,7 +27,12 @@ import duckdb
 from tpm_analytics import calendar
 from tpm_analytics.silver._duck import read_parquet, sql_string
 from tpm_analytics.training.analog import create_analog_features
-from tpm_analytics.training.audits import duplicate_audit, scrape_gap_audit, v2_chain_audit
+from tpm_analytics.training.audits import (
+    duplicate_audit,
+    scrape_gap_audit,
+    v2_chain_audit,
+    v2_identity_audit,
+)
 from tpm_analytics.training.bands import JOURNEY_BANDS, ttd_band_case
 from tpm_analytics.training.chains import ChainStats, build_chain_map
 from tpm_analytics.training.config import TrainingConfig
@@ -37,7 +43,14 @@ from tpm_analytics.training.identity import (
     berlin_week_sql,
     series_key_sql,
 )
-from tpm_analytics.training.labels import breach_sql, price_cents_sql
+from tpm_analytics.training.labels import (
+    breach_sql,
+    censor_reason_sql,
+    fare_lost_sql,
+    label_observed_sql,
+    nullable_breach_sql,
+    price_cents_sql,
+)
 from tpm_analytics.training.sources import SourceSpec
 
 
@@ -53,6 +66,47 @@ def _phase(name: str, started: float) -> float:
     finished = time.perf_counter()
     _LOGGER.info("%s: %.1f s", name, finished - started)
     return finished
+
+
+class TempPeakSampler:
+    """Sample DuckDB's spill directory and keep the largest on-disk size."""
+
+    def __init__(self, directory: Path, interval_seconds: float = 1.0) -> None:
+        """Initialise the sampler for one DuckDB temp directory."""
+        self.directory = directory
+        self.interval_seconds = interval_seconds
+        self.peak_bytes = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background sampler."""
+        self._thread = threading.Thread(target=self._run, name="duckdb-temp-peak", daemon=True)
+        self._thread.start()
+
+    def _sample(self) -> None:
+        """Update the peak with the current directory size."""
+        total = 0
+        try:
+            for path in self.directory.rglob("*"):
+                if path.is_file():
+                    total += path.stat().st_size
+        except OSError:
+            return
+        self.peak_bytes = max(self.peak_bytes, total)
+
+    def _run(self) -> None:
+        """Sample until stopped."""
+        while not self._stop.wait(self.interval_seconds):
+            self._sample()
+
+    def stop(self) -> int:
+        """Stop sampling and return the peak in bytes."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._sample()
+        return self.peak_bytes
 
 
 @dataclass(frozen=True)
@@ -81,6 +135,7 @@ class DatasetStats:
     route_days: int
     splits: tuple[SplitStats, ...]
     duration_seconds: float
+    temp_peak_bytes: int = 0
     warnings: tuple[str, ...] = ()
     profile: dict[str, Any] = field(default_factory=dict)
 
@@ -206,6 +261,18 @@ def _duckdb_settings(connection: duckdb.DuckDBPyConnection) -> dict[str, str | N
         else:
             settings[name] = None if row is None else str(row[0])
     return settings
+
+
+def _duckdb_temp_directory(connection: duckdb.DuckDBPyConnection) -> Path | None:
+    """Return DuckDB's spill directory, or ``None`` when it is not configured."""
+    try:
+        row = connection.execute("SELECT current_setting('temp_directory')").fetchone()
+    except duckdb.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    path = Path(str(row[0])).resolve()
+    return path if path.is_dir() else None
 
 
 def _source_inventory(connection: duckdb.DuckDBPyConnection, source: SourceSpec) -> list[dict[str, Any]]:
@@ -343,8 +410,7 @@ def _create_views(
             connection,
             f"""
         SELECT count(*) FROM {source_sql}
-        WHERE fare_lowest_eur IS NOT NULL
-          AND observed_at < departure_planned
+        WHERE observed_at < departure_planned
           AND (
             departure_date <= DATE '{splits.train_end.isoformat()}'
             OR departure_date BETWEEN DATE '{splits.validation_select_start.isoformat()}'
@@ -500,6 +566,37 @@ def _create_views(
         CREATE OR REPLACE TEMP VIEW history AS
         SELECT chain_id, observed_at, price_eur, load_factor_ordinal
         FROM chain_dedup
+        """
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP VIEW chain_priced_history AS
+        SELECT
+            chain_id,
+            observed_at,
+            price_eur,
+            max(CASE WHEN price_eur IS NOT NULL THEN 1 ELSE 0 END) OVER (
+                PARTITION BY chain_id
+                ORDER BY observed_at
+                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+            ) AS prior_priced
+        FROM chain_dedup
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP VIEW unpriced_checks AS
+        SELECT DISTINCT
+            route_id,
+            departure_date,
+            service_class,
+            train_number,
+            observed_at
+        FROM {source_sql}
+        WHERE schema_version = 2
+          AND journey_id IS NOT NULL
+          AND fare_lowest_eur IS NULL
+          AND observed_at < departure_planned
         """
     )
     phase_started = _phase("dedup and history", phase_started)
@@ -741,8 +838,8 @@ def _create_views(
         connection.execute(
             """
             CREATE OR REPLACE TEMP TABLE check_prices AS
-            SELECT d.chain_id, d.observed_at AS check_at, d.price_eur
-            FROM chain_dedup d
+            SELECT d.chain_id, d.observed_at AS check_at, d.price_eur, d.prior_priced
+            FROM chain_priced_history d
             JOIN (
                 SELECT chain_id, check_at FROM check_points
                 UNION
@@ -801,6 +898,9 @@ def _create_views(
                 c26.check_at AS check_at_2226,
                 c26.check_lag_h AS check_lag_2226_h,
                 d.price_eur AS check_price_eur,
+                (d.chain_id IS NOT NULL OR l.observed_at IS NOT NULL) AS check_listed,
+                coalesce(d.prior_priced, CASE WHEN n.price_eur IS NOT NULL THEN 1 ELSE 0 END)
+                    AS check_prior_priced,
                 d24.price_eur AS check_price_2024_eur,
                 d26.price_eur AS check_price_2226_eur,
                 cv.cov_tail_h,
@@ -818,6 +918,12 @@ def _create_views(
             LEFT JOIN check_points_2024 c24 USING (series_key, snapshot_at)
             LEFT JOIN check_points_2226 c26 USING (series_key, snapshot_at)
             LEFT JOIN check_prices d ON d.chain_id = n.chain_id AND d.check_at = c.check_at
+            LEFT JOIN unpriced_checks l
+              ON l.route_id = n.route_id
+             AND l.departure_date = n.departure_date
+             AND l.service_class = n.service_class
+             AND l.train_number = n.train_number
+             AND l.observed_at = c.check_at
             LEFT JOIN check_prices d24 ON d24.chain_id = n.chain_id AND d24.check_at = c24.check_at
             LEFT JOIN check_prices d26 ON d26.chain_id = n.chain_id AND d26.check_at = c26.check_at
             LEFT JOIN coverage_stats cv USING (series_key, snapshot_at)
@@ -849,37 +955,26 @@ def _create_views(
             f"""
             CREATE OR REPLACE TEMP VIEW split_rows AS
             SELECT
-                * EXCLUDE (bucket),
+                * EXCLUDE (bucket, check_listed, check_prior_priced),
                 {headroom_expr} AS headroom_pct,
                 price_eur * (1 + ({headroom_expr}) / 100.0) AS limit_eur,
                 price_cents,
                 check_price_cents,
-                CASE
-                    WHEN check_price_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_next_day,
+                {nullable_breach_sql("check_price_cents", "price_cents", headroom_expr)} AS breached_next_day,
                 (check_at IS NOT NULL) AS eligible,
+                {censor_reason_sql()} AS censor_reason,
+                {fare_lost_sql()} AS fare_lost,
+                {label_observed_sql()} AS label_observed,
+                {nullable_breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)}
+                    AS breached_within_24h,
+                {nullable_breach_sql("check_price_2024_cents", "price_cents", headroom_expr)}
+                    AS breached_at_check_2024,
+                {nullable_breach_sql("check_price_2226_cents", "price_cents", headroom_expr)}
+                    AS breached_at_check_2226,
                 CASE
-                    WHEN check_at IS NULL THEN 'no_check'
-                    WHEN check_price_cents IS NULL THEN 'not_listed'
-                    ELSE NULL
-                END AS censor_reason,
-                CAST(FALSE AS BOOLEAN) AS fare_lost,
-                (check_at IS NOT NULL AND check_price_cents IS NOT NULL) AS label_observed,
-                CASE
-                    WHEN future_max_fare_24h_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_within_24h,
-                CASE
-                    WHEN check_price_2024_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_2024_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_at_check_2024,
-                CASE
-                    WHEN check_price_2226_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_2226_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_at_check_2226,
-                CASE
-                    WHEN future_max_fare_24h_cents IS NULL OR check_price_2024_cents IS NULL THEN NULL
+                    WHEN price_cents IS NULL
+                      OR future_max_fare_24h_cents IS NULL
+                      OR check_price_2024_cents IS NULL THEN NULL
                     WHEN {breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)}
                      AND NOT {breach_sql("check_price_2024_cents", "price_cents", headroom_expr)}
                     THEN 1 ELSE 0
@@ -1170,7 +1265,9 @@ def _profile(
             count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (WHERE censor_reason = 'no_check') AS no_check,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE fare_lost) AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'fare_lost') AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'never_priced') AS never_priced,
+            count(*) FILTER (WHERE censor_reason = 'unpriced_snapshot') AS unpriced_snapshot,
             avg(CASE WHEN eligible THEN 1 ELSE 0 END) AS eligible_share,
             avg(CASE WHEN label_observed THEN 1 ELSE 0 END) AS labelled_share,
             avg(CASE WHEN label_observed THEN breached_next_day END) AS prevalence,
@@ -1208,7 +1305,9 @@ def _profile(
             count(*) FILTER (WHERE label_observed) AS labelled,
             count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE fare_lost) AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'fare_lost') AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'never_priced') AS never_priced,
+            count(*) FILTER (WHERE censor_reason = 'unpriced_snapshot') AS unpriced_snapshot,
             avg(breached_next_day) FILTER (WHERE label_observed) AS prevalence,
             median(check_lag_h) FILTER (WHERE eligible) AS median_check_lag_h,
             quantile_cont(check_lag_h, 0.1) FILTER (WHERE eligible) AS p10_check_lag_h,
@@ -1625,6 +1724,7 @@ def _profile(
     return {
         "chain": chain_stats.to_dict(),
         "chain_v2": v2_chain_audit(connection, source_sql, strict=chain_stats.strict),
+        "v2_identity": v2_identity_audit(connection, source_sql),
         "duplicates": duplicate_audit(connection),
         "scrape_gap": scrape_gap_audit(connection),
         "headroom": [
@@ -1788,6 +1888,10 @@ def build_dataset(
     # Provenance is the checkout state when the build starts, not when it happens to finish.
     git_sha, git_dirty, git_untracked = _git_state()
     started = time.perf_counter()
+    temp_directory = _duckdb_temp_directory(connection)
+    temp_sampler = TempPeakSampler(temp_directory) if temp_directory is not None else None
+    if temp_sampler is not None:
+        temp_sampler.start()
     out_dir = out_dir.resolve()
     dataset_dir = out_dir / "dataset"
     calendar_set = "full" if study else config.calendar.feature_set
@@ -1907,6 +2011,7 @@ def build_dataset(
         roles_path.write_bytes(roles_bytes)
         source_inventory = _source_inventory(connection, source)
         git_sha_end, git_dirty_end, git_untracked_end = _git_state()
+        temp_peak_bytes = temp_sampler.stop() if temp_sampler is not None else 0
         forward_manifest = {
             "forward": True,
             "run_id": run_id,
@@ -1945,6 +2050,7 @@ def build_dataset(
             "git_untracked_end": list(git_untracked_end),
             "runtime_seconds": round(time.perf_counter() - started, 3),
             "peak_rss_kb": _peak_rss_kb(),
+            "duckdb_temp_peak_bytes": temp_peak_bytes,
             "threads": threads,
             "cli_argv": list(cli_argv or ()),
             "duckdb_settings": _duckdb_settings(connection),
@@ -1961,6 +2067,7 @@ def build_dataset(
             route_days=route_days,
             splits=(),
             duration_seconds=round(time.perf_counter() - started, 3),
+            temp_peak_bytes=temp_peak_bytes,
             profile={"forward": forward_manifest},
         )
     split_names = ("train", "validation_select", "validation_calibrate", "test")
@@ -2032,6 +2139,8 @@ def build_dataset(
                 }
             )
 
+    temp_peak_bytes = temp_sampler.stop() if temp_sampler is not None else 0
+    stats = replace(stats, temp_peak_bytes=temp_peak_bytes)
     roles_payload = column_roles(active_spec, candidate_features)
     roles_bytes = (json.dumps(roles_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     manifest = {
@@ -2042,6 +2151,7 @@ def build_dataset(
         "source_rows": source_rows,
         "source_inventory": source_inventory,
         "dataset_peak_rss_kb": _peak_rss_kb(),
+        "duckdb_temp_peak_bytes": temp_peak_bytes,
         "git_sha": git_sha,
         "git_dirty": git_dirty,
         "git_untracked": list(git_untracked),

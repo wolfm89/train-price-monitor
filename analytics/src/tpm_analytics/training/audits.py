@@ -373,3 +373,126 @@ def v2_chain_audit(
         "different_itinerary_merges": merged_series - same_itinerary_merges,
         "merge_rate": 0.0 if matched_series == 0 else merged_series / matched_series,
     }
+
+
+def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) -> dict[str, Any] | None:
+    """Measure whether the v2 ``journey_id`` behaves as one stable journey.
+
+    The unit is the v1-style itinerary key, not ``journey_id``: an itinerary can carry several ids
+    over its lifetime. A window is one ``(itinerary, journey_id)`` pair; a window after the first
+    one starts mid-stream. This is a descriptive v2-internal audit, not a v1 link-precision check.
+    """
+    row = connection.execute(
+        f"""
+        WITH v2 AS (
+            SELECT
+                observed_at,
+                departure_date,
+                service_class,
+                journey_id,
+                {series_key_sql()} AS series_key
+            FROM {source_sql}
+            WHERE schema_version = 2
+              AND journey_id IS NOT NULL
+        ),
+        bounds AS (
+            SELECT
+                count(*) AS rows,
+                count(DISTINCT journey_id) AS journeys,
+                count(DISTINCT series_key) AS itineraries,
+                min(observed_at) AS first_observed_at,
+                max(observed_at) AS last_observed_at,
+                min(departure_date) AS first_departure,
+                max(departure_date) AS last_departure
+            FROM v2
+        ),
+        id_windows AS (
+            SELECT series_key, journey_id, count(*) AS observations
+            FROM v2
+            GROUP BY 1, 2
+        ),
+        itineraries AS (
+            SELECT series_key, count(*) AS ids
+            FROM id_windows
+            GROUP BY 1
+        ),
+        id_classes AS (
+            SELECT journey_id, count(DISTINCT service_class) AS classes
+            FROM v2
+            GROUP BY 1
+        ),
+        id_classes_series AS (
+            SELECT journey_id, service_class, count(DISTINCT series_key) AS itineraries
+            FROM v2
+            GROUP BY 1, 2
+        ),
+        sequences AS (
+            SELECT
+                series_key,
+                observed_at,
+                journey_id,
+                lag(journey_id) OVER (PARTITION BY series_key ORDER BY observed_at) AS previous_id
+            FROM v2
+        ),
+        switches AS (
+            SELECT
+                series_key,
+                count(DISTINCT journey_id) AS ids,
+                count(*) FILTER (
+                    WHERE previous_id IS NOT NULL AND journey_id <> previous_id
+                ) AS id_switches
+            FROM sequences
+            GROUP BY 1
+        )
+        SELECT
+            bounds.rows,
+            bounds.journeys,
+            bounds.itineraries,
+            (SELECT sum(ids) FROM itineraries),
+            (SELECT sum(ids - 1) FROM itineraries),
+            (SELECT sum(id_switches) FROM switches),
+            (SELECT count(*) FROM switches WHERE id_switches > ids - 1),
+            (SELECT count(*) FROM itineraries WHERE ids >= 2),
+            (SELECT count(*) FROM itineraries WHERE ids >= 3),
+            (SELECT count(*) FROM id_classes_series WHERE itineraries > 1),
+            (SELECT count(*) FROM id_classes WHERE classes > 1),
+            date_diff('day', bounds.first_observed_at, bounds.last_observed_at) + 1,
+            bounds.first_departure,
+            bounds.last_departure
+        FROM bounds
+        """
+    ).fetchone()
+    if row is None or int(row[0]) == 0:
+        return None
+    (
+        rows,
+        journeys,
+        itineraries,
+        id_windows,
+        mid_stream,
+        id_switches,
+        recurring,
+        multi_id,
+        three_plus,
+        id_multi_series,
+        id_multi_class,
+        days,
+        first_dep,
+        last_dep,
+    ) = row
+    return {
+        "rows": int(rows),
+        "journeys": int(journeys),
+        "itineraries": int(itineraries),
+        "id_windows": int(id_windows),
+        "mid_stream_windows": int(mid_stream),
+        "mid_stream_share": 0.0 if id_windows == 0 else mid_stream / id_windows,
+        "id_switches": int(id_switches),
+        "recurring_itineraries": int(recurring),
+        "multi_id_itineraries": int(multi_id),
+        "three_plus_id_itineraries": int(three_plus),
+        "journey_id_class_multi_series": int(id_multi_series),
+        "journey_id_multi_class": int(id_multi_class),
+        "v2_days": int(days),
+        "departure_window": [str(first_dep), str(last_dep)],
+    }

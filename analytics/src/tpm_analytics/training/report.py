@@ -205,6 +205,9 @@ def _report(
             item["censored"],
             item["no_check"],
             item["not_listed"],
+            item.get("fare_lost", 0),
+            item.get("never_priced", 0),
+            item.get("unpriced_snapshot", 0),
             _p(item.get("eligible_share")),
             _p(item.get("labelled_share")),
             _p(item.get("censor_share")),
@@ -655,6 +658,9 @@ def _report(
             "censored",
             "no check",
             "not listed",
+            "fare lost",
+            "never priced",
+            "unpriced snapshot",
             "eligible share",
             "labelled share",
             "censor share",
@@ -751,12 +757,65 @@ def _report(
         ],
         chain_v2_rows,
     )
+    v2_identity = stats.profile.get("v2_identity")
+    v2_identity_rows = (
+        [
+            [
+                f"{v2_identity['departure_window'][0]}..{v2_identity['departure_window'][1]}",
+                v2_identity["v2_days"],
+                v2_identity["rows"],
+                v2_identity["journeys"],
+                v2_identity["itineraries"],
+                v2_identity["id_windows"],
+                v2_identity["mid_stream_windows"],
+                _p(v2_identity["mid_stream_share"]),
+                v2_identity["id_switches"],
+                v2_identity["recurring_itineraries"],
+                v2_identity["multi_id_itineraries"],
+                v2_identity["three_plus_id_itineraries"],
+                v2_identity["journey_id_class_multi_series"],
+                v2_identity["journey_id_multi_class"],
+            ]
+        ]
+        if v2_identity
+        else []
+    )
+    v2_identity_table = _table(
+        [
+            "departure window",
+            "v2 days",
+            "v2 rows",
+            "journey ids",
+            "itineraries",
+            "id windows",
+            "mid-stream windows",
+            "mid-stream share",
+            "id switches",
+            "recurring itineraries",
+            "itineraries with 2+ ids",
+            "itineraries with 3+ ids",
+            "id/class with 2+ series",
+            "ids with both classes",
+        ],
+        v2_identity_rows,
+    )
+    v2_identity_section = (
+        "The v2-internal identity audit counts the v1-style itinerary key against the v2 "
+        "`journey_id`. A window is one `(itinerary, journey_id)` pair; windows after the first "
+        "start mid-stream. `id switches` counts ordered id changes within an itinerary, and "
+        "`recurring itineraries` counts an id that returns after another id. `id/class with 2+ "
+        "series` can reflect documented itinerary-key granularity (arrival/transfer or a bucket "
+        "edge), not only an identity error; `ids with both classes` is expected because the id is "
+        "class-independent.\n\n" + v2_identity_table
+        if v2_identity
+        else "No v2 rows are present in the source; the v2-internal identity audit is omitted."
+    )
     chain_v2_section = (
         "The v2 handover audit compares the v1 chains with the v2 `journey_id` sequence, per "
         "`(journey_id, service_class)` because the v2 id does not distinguish service class. "
         "v1 and v2 never share a scrape, so this is a **handover diagnostic, not a link-precision "
-        "check**; the sequential splits are possible missed links. A v2-internal `journey_id` "
-        "precision/recall audit is scheduled for a later training stage. `no v1 counterpart` counts sequences "
+        "check**; the sequential splits are possible missed links. The v2-internal `journey_id` "
+        "audit is reported below. `no v1 counterpart` counts sequences "
         "whose departure has no earlier v1 series at all; the unmatched share uses only the "
         "overlap. A v2 sequence that matches several chains is a split; a chain matched by several "
         "v2 sequences is a merge. The v2 id hashes the full vehicle itinerary while the v1 series "
@@ -1149,8 +1208,10 @@ def _report(
 
 A row is **eligible** when its route-day scrape grid has a check between 20 h and 28 h after the
 snapshot, before departure. The label is the chain's fare at the check closest to `t + 24 h`; a
-missing chain at that scrape censors the row (`not_listed`) rather than becoming a negative. The
-R24 columns are defined only for 24 h-7 d and use the separate within-24 h maximum diagnostic.
+missing chain at that scrape censors the row (`not_listed`) rather than becoming a negative.
+`no_check` rows are ineligible, so the reason columns are not a partition of `censored`.
+`unpriced_snapshot`, `fare_lost` and `never_priced` are v2-only states. The R24 columns are defined
+only for 24 h-7 d and use the separate within-24 h maximum diagnostic.
 
 The 24-48 h end of the domain has lower eligibility because the next-day check must still be before
 departure:
@@ -1299,6 +1360,8 @@ include test departures. They are not the 24 h-30 d model domain.
 {chain_size_table}
 
 {chain_v2_section}
+
+{v2_identity_section}
 
 ### Same-scrape key audit
 

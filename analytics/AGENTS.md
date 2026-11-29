@@ -32,12 +32,13 @@ The `train` group adds numpy, scikit-learn, scipy, joblib and pyarrow. CI instal
 analytics job and the manual pre-commit `ty` hook; `uv export --no-dev` must keep it out of the
 Lambda image.
 
-The training CLI defaults to DuckDB `memory_limit=6GB` and `max_temp_size=20GB`; override them with
+The training CLI defaults to DuckDB `memory_limit=6GB` and `max_temp_size=100GB`; override them with
 `TRAIN_DUCKDB_MEMORY_LIMIT` and `TRAIN_DUCKDB_MAX_TEMP_SIZE`. Both effective values are recorded in
-`dataset_manifest.json` under `duckdb_settings`. The 20 GB temp default is sized for a plain 5 %
-route-day build. The analog study build spills more than 20 GB; set
-`TRAIN_DUCKDB_MAX_TEMP_SIZE=64GB` for `--feature-study` and record the temp peak. Raise it for the
-10/25/50 % learning-curve runs.
+`dataset_manifest.json` under `duckdb_settings`; `duckdb_temp_peak_bytes` records the sampled spill
+peak. The default backtest sample is **10 %**; it measured 39.1 GiB peak temp and 7.93 GiB peak RSS.
+The 5 % static path stays frozen. The analog study build spills more than 20 GB; set
+`TRAIN_DUCKDB_MAX_TEMP_SIZE=64GB` for `--feature-study` and record the temp peak. Raise the limit
+before trying 25 %, which does not fit without the loader change.
 
 S3 credentials are frozen into a temporary DuckDB secret for the run. IAM Identity Center role
 sessions default to one hour; for a long scan, download the silver build to `analytics/.data/` and
@@ -133,7 +134,8 @@ v2-only and mixed-schema input.
   beside the file, so it proves integrity, not authenticity. A cache-free 5 % backtest peaked at
   6.35 GiB in an earlier twin; the final cold run reached 6.24 GiB (the development run 6.30 GiB).
   The dataset build sets the peak. Earlier cold runs recorded 11.0-11.5 GiB under concurrent load,
-  so treat any single figure as per-phase and measure before scaling; 10 % has not been measured.
+  so treat any single figure as per-phase and measure before scaling. The 10 % run measured 7.93 GiB
+  peak RSS and 39.1 GiB peak temp; 25 % does not fit without the loader change.
 - **Recipe selection is development-only.** `training/selection.py` performs a joint search over
   every model x calibration pair on the development folds and refuses any other role. Comparison
   is a paired departure-date cluster bootstrap (2,000 replicates) on delta log loss (primary) and
@@ -205,8 +207,10 @@ v2-only and mixed-schema input.
   hash.
 - The label is the **next-day fare**: the chain's fare at the route-day check closest to
   `t + 24 h` inside 20-28 h and before departure. Eligibility depends only on the route-day scrape
-  grid. A chain missing at the check is censored (`censor_reason = 'not_listed'`), not a negative;
-  `fare_lost` is reserved for v2 listed-without-fare events and is false in the v1 baseline.
+  grid. Censoring is one of `no_check`, `not_listed`, `fare_lost`, `never_priced` or
+  `unpriced_snapshot`; a chain missing at the check is `not_listed`, not a negative. `fare_lost`
+  requires a v2 listed-without-fare check after a priced observation; it is false in v1 and NULL
+  when the check is not listed. `label_observed` also requires a priced snapshot.
   `label_window_end` is the check time and is at most `t + 28 h`.
 - Fares are compared as integer cents with the one shared definition in
   `training/labels.py`: `check_cents * 100 >= price_cents * (100 + headroom)`. A fare exactly on

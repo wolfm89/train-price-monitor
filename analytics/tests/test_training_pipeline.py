@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -50,6 +51,7 @@ from tpm_analytics.training.dataset import (
     DatasetError,
     DatasetStats,
     SplitStats,
+    TempPeakSampler,
     _final_columns,
     _git_state,
     _source_inventory,
@@ -1723,6 +1725,35 @@ def test_v2_row_in_a_split_fails(tmp_path: Path) -> None:
         connection.close()
 
 
+def test_unpriced_v2_row_in_a_split_fails(tmp_path: Path) -> None:
+    v2 = _row(
+        observed_at=datetime(2026, 7, 1, 6, 0),
+        departure=datetime(2026, 7, 10, 10, 0),
+        route="8011160-8000261",
+        train="ICE1",
+        fare=100.0,
+        schema_version=2,
+        journey_id="journey-1",
+    )
+    v2["fare_lowest_eur"] = None
+    source = tmp_path / "v2-unpriced.parquet"
+    _write_silver(source, [v2])
+    config = load_config(_config(tmp_path))
+    config = replace(config, sample=replace(config.sample, sample_rate=0.05))
+    connection = duckdb.connect()
+    try:
+        with pytest.raises(DatasetError, match="v2"):
+            build_dataset(
+                connection,
+                SourceSpec(glob=str(source), label="v2", build_id=None, manifest_sha256=None),
+                config,
+                tmp_path / "run-v2-unpriced",
+                run_id="v2-unpriced",
+            )
+    finally:
+        connection.close()
+
+
 def test_headroom_bucket_assignment_is_golden(tmp_path: Path) -> None:
     _, out = _build(tmp_path)
     connection = duckdb.connect()
@@ -2148,6 +2179,69 @@ def test_v2_overlap_audit_splits_merges_and_missing_counterpart(tmp_path: Path) 
     assert audit["merge_rate"] == pytest.approx(1.0)
     assert audit["same_itinerary_merges"] == 0
     assert audit["different_itinerary_merges"] == 2
+
+
+def test_v2_identity_audit_counts_mid_stream_id_changes(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 20, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-b",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 12, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["rows"] == 3
+    assert audit["journeys"] == 2
+    assert audit["itineraries"] == 1
+    assert audit["id_windows"] == 2
+    assert audit["mid_stream_windows"] == 1
+    assert audit["mid_stream_share"] == pytest.approx(0.5)
+    assert audit["id_switches"] == 2
+    assert audit["recurring_itineraries"] == 1
+    assert audit["multi_id_itineraries"] == 1
+    assert audit["three_plus_id_itineraries"] == 0
+    assert audit["journey_id_class_multi_series"] == 0
+    assert audit["journey_id_multi_class"] == 0
+    manifest = json.loads((out / "dataset_manifest.json").read_text())
+    assert manifest["duckdb_temp_peak_bytes"] >= 0
+
+
+def test_temp_peak_sampler_records_growth(tmp_path: Path) -> None:
+    directory = tmp_path / "duckdb-tmp"
+    directory.mkdir()
+    (directory / "first").write_bytes(b"x" * 1024)
+    sampler = TempPeakSampler(directory, interval_seconds=0.01)
+    sampler.start()
+    time.sleep(0.05)
+    (directory / "second").write_bytes(b"y" * 2048)
+    time.sleep(0.05)
+    (directory / "second").unlink()
+    assert sampler.stop() >= 3072
 
 
 def test_berlin_week_handles_dst_boundaries() -> None:

@@ -397,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             temp_directory=temp_dir,
             threads=threads,
             memory_limit=os.environ.get("TRAIN_DUCKDB_MEMORY_LIMIT", "6GB"),
-            max_temp_size=os.environ.get("TRAIN_DUCKDB_MAX_TEMP_SIZE", "20GB"),
+            max_temp_size=os.environ.get("TRAIN_DUCKDB_MAX_TEMP_SIZE", "100GB"),
             extensions=extensions,
             secret=source.s3_secret,
         )
@@ -434,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                 temp_directory=study_temp,
                 threads=threads,
                 memory_limit=os.environ.get("TRAIN_DUCKDB_MEMORY_LIMIT", "6GB"),
-                max_temp_size=os.environ.get("TRAIN_DUCKDB_MAX_TEMP_SIZE", "20GB"),
+                max_temp_size=os.environ.get("TRAIN_DUCKDB_MAX_TEMP_SIZE", "100GB"),
                 extensions=extensions,
                 secret=source.s3_secret,
             )

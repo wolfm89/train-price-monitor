@@ -26,7 +26,7 @@
     "inner_bin_hours": 1
   },
   "sample": {
-    "sample_rate": 0.05,
+    "sample_rate": 0.1,
     "max_route_days": null,
     "seed": 42
   },
