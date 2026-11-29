@@ -1,7 +1,7 @@
 """Semantics of the bronze → silver transform."""
 
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -138,31 +138,41 @@ def test_scrapes_per_route_day(build, duck) -> None:
     assert result == [("journey-a", 3), ("journey-b", 1)]
 
 
-def test_observation_eras(tmp_path: Path, duck) -> None:
-    root = tmp_path / "eras"
+def test_quarantined_row_still_counts_as_a_scrape(tmp_path: Path, duck) -> None:
+    """Density measures observations, not published rows; the bad scrape still happened."""
+    root = tmp_path / "density-quarantine"
     write_bronze(
         root / "day=01",
         [
-            bronze_row(
-                observed_at=datetime(2026, 7, 1, 8, 0),
-                journey_id="dense",
-                departure_planned=datetime(2026, 12, 20, 9, 0),
-            ),
-            bronze_row(
-                observed_at=datetime(2026, 10, 1, 8, 0),
-                journey_id="sparse",
-                departure_planned=datetime(2026, 12, 20, 9, 0),
-            ),
-            bronze_row(
-                observed_at=datetime(2026, 11, 13, 18, 14, 59),
-                journey_id="just-before",
-                departure_planned=datetime(2026, 12, 20, 9, 0),
-            ),
-            bronze_row(
-                observed_at=datetime(2026, 11, 13, 18, 15, 49),
-                journey_id="post-fix",
-                departure_planned=datetime(2026, 12, 20, 9, 0),
-            ),
+            bronze_row(observed_at=datetime(2026, 11, 14, 8, 0), journey_id="good"),
+            bronze_row(observed_at=datetime(2026, 11, 14, 9, 0), journey_id="bad", duration_minutes=-1),
+        ],
+        schema_version=2,
+    )
+    target = tmp_path / "silver-density-quarantine"
+    stats = run_build(str(root / "**" / "*.parquet"), target)
+
+    assert stats.quarantined_rows == 1
+    assert rows(
+        duck,
+        Built(stats=stats, target=target),
+        "SELECT journey_id, scrapes_per_route_day_final FROM {silver}",
+    ) == [("good", 2)]
+
+
+def test_observation_eras(tmp_path: Path, duck) -> None:
+    root = tmp_path / "eras"
+    itinerary = {
+        "departure_planned": datetime(2026, 12, 20, 9, 0),
+        "arrival_planned": datetime(2026, 12, 20, 13, 0),
+    }
+    write_bronze(
+        root / "day=01",
+        [
+            bronze_row(observed_at=datetime(2026, 7, 1, 8, 0), journey_id="dense", **itinerary),
+            bronze_row(observed_at=datetime(2026, 10, 1, 8, 0), journey_id="sparse", **itinerary),
+            bronze_row(observed_at=datetime(2026, 11, 13, 18, 14, 59), journey_id="just-before", **itinerary),
+            bronze_row(observed_at=datetime(2026, 11, 13, 18, 15, 49), journey_id="post-fix", **itinerary),
         ],
         schema_version=2,
     )
@@ -406,7 +416,7 @@ def test_iso_calendar_columns(
     root = tmp_path / f"iso-{weekday}"
     write_bronze(
         root / "day=01",
-        [bronze_row(departure_planned=departure, arrival_planned=departure)],
+        [bronze_row(departure_planned=departure, arrival_planned=departure + timedelta(hours=4))],
         schema_version=2,
     )
     built = run_build(str(root / "**" / "*.parquet"), tmp_path / f"silver-iso-{weekday}")

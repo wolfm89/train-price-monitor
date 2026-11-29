@@ -49,6 +49,7 @@ def test_handler_builds_and_publishes(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert result["rows_in"] == 6
     assert result["rows_out"] == 6
     assert result["duplicates_removed"] == 0
+    assert result["quarantined_rows"] == 0
     # The credentials reach the build: without this the first real run fails on read_parquet.
     assert isinstance(seen["s3"], S3Secret)
     assert seen["s3"].region == "eu-central-1"
@@ -59,6 +60,9 @@ def test_handler_builds_and_publishes(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert (bucket / pointer.manifest).is_file()
     manifest = BuildManifest.from_json((bucket / pointer.manifest).read_bytes())
     assert manifest.transform_version == "test-sha"
+    assert manifest.quarantined_rows == 0
+    report = json.loads((bucket / result["quality_report"]).read_text())
+    assert report["build"]["quarantined_rows"] == 0
 
 
 def test_handler_ignores_the_event(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bronze_glob: str) -> None:

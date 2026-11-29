@@ -17,6 +17,19 @@ TIMETABLE_REVIEW_AFTER = "2027-06-13"
 DENSE_ERA_CUTOFF = "2026-09-01 00:00:00"
 OBSERVATION_ERA_CUTOFF = "2026-11-13 18:15:49"
 
+# Post-fix observations whose planned duration is impossible are quarantined instead of failing
+# the weekly build. The bronze rows are immutable and already written, so a scraper-only guard
+# cannot unblock a build that reads them. 3,000 minutes is a 50-hour sanity bound; the 100-row cap
+# is 50x the two known rows and keeps a systematic regression from silently dropping a meaningful
+# share of the corpus.
+MAX_DURATION_MINUTES = 3000
+MAX_QUARANTINE_ROWS = 100
+QUARANTINE_PREDICATE = (
+    f"observed_at >= TIMESTAMP '{OBSERVATION_ERA_CUTOFF}' "
+    f"AND (duration_minutes <= 0 OR duration_minutes > {MAX_DURATION_MINUTES} "
+    "OR arrival_planned <= departure_planned)"
+)
+
 # The compactor's de-duplication key (scraper/src/rows.ts, parquetRowKey). Silver collapses rows
 # that share it, and the gate checks the same columns, so both live here.
 DEDUPE_KEY: tuple[str, ...] = (

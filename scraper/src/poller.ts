@@ -406,6 +406,10 @@ async function pollerHandlerInner(start: number): Promise<boolean> {
       const allRows = [...rows2nd, ...rows1st];
       const pricedRows = allRows.filter((row) => row.fare_lowest_eur !== null).length;
       const unpricedRows = allRows.length - pricedRows;
+      // Includes malformed itineraries, bus-only journeys and departures that
+      // have already left; the row count alone hides why a journey vanished.
+      const skipped2nd = journeys2nd.length - rows2nd.length;
+      const skipped1st = journeys1st.length - rows1st.length;
 
       if (allRows.length === 0) {
         logger.warn('No journeys returned', { route_id: target.route_id, departure_date: target.departure_date });
@@ -449,8 +453,12 @@ async function pollerHandlerInner(start: number): Promise<boolean> {
       logger.info('Target scraped', {
         route_id: target.route_id,
         departure_date: target.departure_date,
+        journeys2nd: journeys2nd.length,
+        journeys1st: journeys1st.length,
         rows2nd: rows2nd.length,
         rows1st: rows1st.length,
+        skipped2nd,
+        skipped1st,
         pricedRows,
         unpricedRows,
         newTier,

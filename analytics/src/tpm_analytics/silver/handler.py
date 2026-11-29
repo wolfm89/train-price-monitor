@@ -286,6 +286,7 @@ def _run_build(
                 build={
                     "manifest": manifest_key(settings.prefix, build_id),
                     "rows_out": stats.rows_out,
+                    "quarantined_rows": stats.quarantined_rows,
                     "partitions": stats.partitions,
                 },
             )
@@ -374,11 +375,13 @@ def _run_build(
     )
     LOGGER.info(
         "silver build finished build_id=%s rows_in=%s rows_out=%s duplicates_removed=%s "
-        "partitions=%s uploaded_bytes=%s deleted_builds=%s warnings=%s duration_seconds=%s",
+        "quarantined_rows=%s partitions=%s uploaded_bytes=%s deleted_builds=%s warnings=%s "
+        "duration_seconds=%s",
         build_id,
         stats.rows_in,
         stats.rows_out,
         stats.duplicates_removed,
+        stats.quarantined_rows,
         stats.partitions,
         result.uploaded_bytes,
         list(result.deleted_builds),
@@ -390,6 +393,7 @@ def _run_build(
         "rows_in": stats.rows_in,
         "rows_out": stats.rows_out,
         "duplicates_removed": stats.duplicates_removed,
+        "quarantined_rows": stats.quarantined_rows,
         "partitions": stats.partitions,
         "uploaded_bytes": result.uploaded_bytes,
         "deleted_builds": list(result.deleted_builds),

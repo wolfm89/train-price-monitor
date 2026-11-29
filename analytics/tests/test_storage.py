@@ -102,6 +102,30 @@ def _manifest_json(build_id: str) -> bytes:
     return manifest.to_json()
 
 
+def test_manifest_version_2_without_quarantine_reads_as_zero() -> None:
+    import json
+
+    from tpm_analytics.silver.manifest import BuildManifest
+
+    payload = json.loads(_manifest_json("20260101T000000Z-abcdef01"))
+    payload.pop("quarantined_rows", None)
+    manifest = BuildManifest.from_json(json.dumps(payload).encode())
+    assert manifest.manifest_version == 2
+    assert manifest.quarantined_rows == 0
+
+
+@pytest.mark.parametrize("version", [1, 4])
+def test_manifest_unknown_version_is_rejected(version: int) -> None:
+    import json
+
+    from tpm_analytics.silver.manifest import BuildManifest
+
+    payload = json.loads(_manifest_json("20260101T000000Z-abcdef01"))
+    payload["manifest_version"] = version
+    with pytest.raises(ValueError, match="unsupported manifest version"):
+        BuildManifest.from_json(json.dumps(payload).encode())
+
+
 def test_s3_pointer_missing_key_is_absent() -> None:
     from tpm_analytics.silver.manifest import pointer_key
     from tpm_analytics.silver.publish import _read_pointer

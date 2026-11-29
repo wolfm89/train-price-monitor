@@ -166,6 +166,12 @@ Sunday 03:30 UTC, after the 03:00 compactor.
   explicitly (see the `CDK_DB_PROXY_REGIONS` note above).
 - **Roll back a silver build:** move `silver/_latest.json` to an older manifest. Builds are kept for
   at least a day and the newest two are retained.
+- **Roll back the silver Lambda across a manifest bump:** a previous reader ignores a newer
+  manifest version, so the pointer falls back to the newest readable build and retention stops
+  pruning the newer build. Roll back within one build cycle, before a second version-3 build
+  replaces the last version-2 manifest, or move `silver/_latest.json` to a version-2 manifest
+  first. Otherwise the backwards-pointer and corpus-shrink guards lose their baseline. Expect
+  `silver/builds/` to hold one extra build until a version-3-aware deploy runs retention.
 - **Quality reports** are kept indefinitely; `silver/builds/` keeps two builds.
 - **`ToolkitCleaner`** removes unused CDK ECR/S3 assets daily, keeping assets newer than 10 days.
 

@@ -17,7 +17,7 @@ _CONFIG = load_config()
 BUILD_ROOT = _CONFIG.builds_root
 MANIFEST_NAME = _CONFIG.manifest_name
 POINTER_NAME = _CONFIG.pointer_name
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
 
 # 20261114T173000Z-a1b2c3d4: sortable by time, unique within a second.
 BUILD_ID_PATTERN = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
@@ -54,6 +54,7 @@ class BuildManifest:
     constants_sha256: str
     warnings: tuple[str, ...]
     files: tuple[BuildFile, ...]
+    quarantined_rows: int = 0
 
     @property
     def total_bytes(self) -> int:
@@ -71,11 +72,17 @@ class BuildManifest:
         """Build an instance from JSON data."""
         payload = json.loads(data)
         version = payload.get("manifest_version")
-        if version != MANIFEST_VERSION:
-            raise ValueError(f"unsupported manifest version {version!r}; this reader knows {MANIFEST_VERSION}")
+        # Version 2 manifests predate quarantined_rows; default it to zero so the pointer written
+        # by an older build stays readable across the upgrade. Accept the whole readable range so
+        # the next bump does not make today's manifests unreadable.
+        if not isinstance(version, int) or not 2 <= version <= MANIFEST_VERSION:
+            raise ValueError(
+                f"unsupported manifest version {version!r}; this reader knows 2 through {MANIFEST_VERSION}"
+            )
         files = tuple(BuildFile(key=item["key"], bytes=int(item["bytes"])) for item in payload.pop("files"))
         payload["source_files"] = tuple(payload.get("source_files", ()))
         payload["warnings"] = tuple(payload.get("warnings", ()))
+        payload.setdefault("quarantined_rows", 0)
         return cls(**payload, files=files)
 
 

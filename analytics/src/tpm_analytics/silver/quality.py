@@ -12,7 +12,13 @@ from dataclasses import dataclass
 import duckdb
 
 from tpm_analytics.silver._duck import read_parquet, scalar
-from tpm_analytics.silver.constants import DEDUPE_KEY, OBSERVATION_ERA_CUTOFF, TIMETABLE_REVIEW_AFTER
+from tpm_analytics.silver.constants import (
+    DEDUPE_KEY,
+    MAX_QUARANTINE_ROWS,
+    OBSERVATION_ERA_CUTOFF,
+    QUARANTINE_PREDICATE,
+    TIMETABLE_REVIEW_AFTER,
+)
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "observed_at",
@@ -128,11 +134,10 @@ ROW_CHECKS: tuple[tuple[str, str], ...] = (
         " OR ".join(f"{column} IS NULL" for column in REQUIRED_NON_NULL),
     ),
     ("service_class outside {1,2}", "service_class NOT IN (1, 2)"),
-    # Historical rows can predate the arrival-after-departure guarantee; only new data is gated.
-    (
-        "non-positive duration after the fix",
-        f"observed_at >= TIMESTAMP '{OBSERVATION_ERA_CUTOFF}' AND (duration_minutes <= 0 OR duration_minutes > 3000)",
-    ),
+    # Historical rows predate the duration guarantee. The observation-era cutoff is the era
+    # boundary, not the date this guard shipped; the transform quarantines the gated rows, so a
+    # non-zero count here means the filter regressed.
+    ("impossible duration after the fix", f"COALESCE({QUARANTINE_PREDICATE}, FALSE)"),
     ("fare outside a plausible range", "fare_lowest_eur <= 0 OR fare_lowest_eur > 1000"),
     ("negative transfers_actual", "transfers_actual < 0"),
     # Before #141 the poller wrote journeys that had already left; that is history, not a
@@ -197,6 +202,16 @@ class QualityError(RuntimeError):
         super().__init__(f"silver quality gate failed: {summary}")
 
 
+def quarantine_violation(quarantined_rows: int) -> Violation | None:
+    """Return the cap violation for a build's quarantine count, if any."""
+    if quarantined_rows <= MAX_QUARANTINE_ROWS:
+        return None
+    return Violation(
+        "too many quarantined rows",
+        f"{quarantined_rows} > {MAX_QUARANTINE_ROWS}; inspect bronze",
+    )
+
+
 def _silver_source(silver_glob: str) -> str:
     """Return the SQL relation for the silver build."""
     return read_parquet(silver_glob, hive_partitioning=True)
@@ -242,8 +257,13 @@ def check(
     silver_glob: str,
     bronze_rows: int | None = None,
     expected_rows: int | None = None,
+    quarantined_rows: int = 0,
 ) -> Report:
-    """Run every invariant against the built silver layer."""
+    """Run every invariant against the built silver layer.
+
+    ``quarantined_rows`` is the build's counted loss; the gate refuses more than
+    ``MAX_QUARANTINE_ROWS``.
+    """
     silver = _silver_source(silver_glob)
     silver_columns = _columns(connection, silver)
     missing = [column for column in REQUIRED_COLUMNS if column not in silver_columns]
@@ -268,6 +288,8 @@ def check(
         violations.append(Violation("bronze changed during build", f"{bronze_rows} -> {current_rows}"))
     if expected_rows is not None and expected_rows != rows_out:
         violations.append(Violation("row count != transform output", f"{expected_rows} != {rows_out}"))
+    if (violation := quarantine_violation(quarantined_rows)) is not None:
+        violations.append(violation)
 
     return Report(rows=rows_out, violations=tuple(violations))
 

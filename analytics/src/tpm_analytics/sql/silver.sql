@@ -1,12 +1,14 @@
 -- Bronze Parquet → silver Parquet.
 --
--- The three placeholders are substituted by tpm_analytics.silver.build before execution:
+-- The placeholders are substituted by tpm_analytics.silver.build before execution:
 --   {{BRONZE_SOURCE}}  table expression over the bronze glob (adds missing v2 columns as NULL)
 --   {{STATIONS_PATH}}  station dimension JSON
 --   {{TARGET}}         output directory for this build
+--   {{QUARANTINE_PREDICATE}}  post-fix rows with an impossible planned duration
 --
--- The transform drops duplicate observations and otherwise never filters. The column contract is documented in
--- analytics/README.md and asserted by tpm_analytics.silver.quality.
+-- The transform drops duplicate observations and quarantines impossible-duration rows after the
+-- observation-era cutoff. The column contract is documented in analytics/README.md and asserted by
+-- tpm_analytics.silver.quality. The predicate is shared with the gate and the build accounting.
 --
 -- All calendar attributes (date, weekday, hour, timetable period, partition) are Berlin wall time.
 -- The DB timetable runs on local time, and a 00:30 CET departure is 23:30 UTC on the previous day,
@@ -18,6 +20,14 @@ COPY (
     -- trades that for multiple column-pruned scans of bronze (four READ_PARQUET nodes).
     WITH bronze AS NOT MATERIALIZED (
         SELECT * FROM {{BRONZE_SOURCE}}
+    ),
+
+    -- A malformed itinerary is dropped rather than failing the whole build. The cutoff is the
+    -- observation-era boundary (the earlier poller fix), not this guard; pre-cutoff history is
+    -- kept because it predates the duration guarantee.
+    eligible AS NOT MATERIALIZED (
+        SELECT * FROM bronze
+        WHERE NOT COALESCE({{QUARANTINE_PREDICATE}}, FALSE)
     ),
 
     stations AS (
@@ -39,7 +49,7 @@ COPY (
             COALESCE(NULLIF(b.source_profile, ''), 'dbweb') AS source_profile,
             COALESCE(NULLIF(b.query_mode, ''), 'bestprice') AS query_mode,
             timezone('Europe/Berlin', b.departure_planned AT TIME ZONE 'UTC') AS departure_local
-        FROM bronze b
+        FROM eligible b
     ),
 
     -- Deduplicate only keys that actually repeat. A global window over all ~107M rows spills
@@ -83,7 +93,9 @@ COPY (
 
     -- Scrapes are keyed by route and the scraper's local departure day; every row of that pair
     -- shares the count. Bucketing by the UTC date would mix two target days around midnight.
-    -- Reads bronze directly; `normalised` is NOT MATERIALIZED and inlined where used.
+    -- Reads bronze directly: a quarantined row still records that the poller observed the
+    -- route-day, so it stays in the density count. `normalised` is NOT MATERIALIZED and inlined
+    -- where used.
     route_day_density AS (
         SELECT
             route_id,

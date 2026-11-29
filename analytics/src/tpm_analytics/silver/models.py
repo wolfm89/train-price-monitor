@@ -16,3 +16,4 @@ class BuildStats:
     partitions: int
     duration_seconds: float
     verified: bool
+    quarantined_rows: int
