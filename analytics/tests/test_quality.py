@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from tests.conftest import BERLIN, MUNICH, V1_FIELDS, Built, bronze_row, v1_row, write_bronze
-from tpm_analytics.silver import quality
+from tpm_analytics.silver import constants, quality
 from tpm_analytics.silver.build import run_build
 
 
@@ -25,6 +25,7 @@ def violations_for(connection: duckdb.DuckDBPyConnection, built: Built, source: 
         silver_glob=str(built.target / "**" / "*.parquet"),
         bronze_rows=built.stats.rows_in,
         expected_rows=built.stats.rows_out,
+        quarantined_rows=built.stats.quarantined_rows,
     )
     return list(report.violations)
 
@@ -213,6 +214,21 @@ def test_null_required_field_is_rejected(tmp_path: Path, duck) -> None:
     assert "null required field" in names(violations_for(duck, built, source))
 
 
+def test_null_duration_is_rejected_not_quarantined(tmp_path: Path, duck) -> None:
+    """A NULL predicate must not silently drop the row before the required-field check."""
+    root = tmp_path / "null-duration"
+    write_bronze(
+        root / "day=01",
+        [bronze_row(duration_minutes=None)],
+        schema_version=2,
+        nullable={"duration_minutes": True},
+    )
+    source = str(root / "**" / "*.parquet")
+    built = unchecked(source, tmp_path / "silver-null-duration")
+    assert built.stats.quarantined_rows == 0
+    assert "null required field" in names(violations_for(duck, built, source))
+
+
 def test_unknown_schema_version_is_rejected(tmp_path: Path, duck) -> None:
     root = tmp_path / "schema-v3"
     write_bronze(root / "day=01", [bronze_row(schema_version=3)], schema_version=2)
@@ -274,16 +290,150 @@ def test_invalid_service_class_is_rejected(tmp_path: Path, duck) -> None:
     assert "service_class outside {1,2}" in names(violations_for(duck, built, source))
 
 
-def test_zero_duration_is_rejected_after_the_fix(tmp_path: Path, duck) -> None:
-    root = tmp_path / "zero-duration"
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"journey_id": "bad", "duration_minutes": -64},
+        {"journey_id": "bad", "duration_minutes": 0},
+        {"journey_id": "bad", "duration_minutes": 3001},
+        {
+            "journey_id": "bad",
+            "duration_minutes": 240,
+            "departure_planned": datetime(2026, 11, 15, 10, 0),
+            "arrival_planned": datetime(2026, 11, 15, 9, 0),
+        },
+    ],
+)
+def test_impossible_duration_is_quarantined_after_the_fix(tmp_path: Path, duck, bad: dict[str, object]) -> None:
+    root = tmp_path / "quarantine"
     write_bronze(
         root / "day=01",
-        [bronze_row(observed_at=datetime(2026, 11, 14, 8, 0), duration_minutes=0)],
+        [
+            bronze_row(journey_id="good"),
+            bronze_row(observed_at=datetime(2026, 11, 14, 8, 0), **bad),
+        ],
         schema_version=2,
     )
     source = str(root / "**" / "*.parquet")
-    built = unchecked(source, tmp_path / "silver-zero-duration")
-    assert "non-positive duration after the fix" in names(violations_for(duck, built, source))
+    target = tmp_path / "silver-quarantine"
+    stats = run_build(source, target)
+
+    assert stats.rows_in == 2
+    assert stats.rows_out == 1
+    assert stats.quarantined_rows == 1
+    assert stats.duplicates_removed == 0
+    assert violations_for(duck, Built(stats=stats, target=target), source) == []
+    assert duck.execute(
+        f"SELECT journey_id FROM read_parquet('{target}/**/*.parquet', union_by_name = true, hive_partitioning = true)"
+    ).fetchall() == [("good",)]
+
+
+def test_pre_fix_impossible_duration_is_kept(tmp_path: Path, duck) -> None:
+    """The observation-era cutoff predates this guard; historical v1 rows stay in the corpus."""
+    root = tmp_path / "quarantine-history"
+    write_bronze(
+        root / "day=01",
+        [v1_row(observed_at=datetime(2026, 6, 1, 8, 0), duration_minutes=0)],
+        schema_version=1,
+    )
+    source = str(root / "**" / "*.parquet")
+    target = tmp_path / "silver-quarantine-history"
+    stats = run_build(source, target)
+
+    assert stats.rows_in == 1
+    assert stats.rows_out == 1
+    assert stats.quarantined_rows == 0
+    assert violations_for(duck, Built(stats=stats, target=target), source) == []
+
+
+def test_quarantined_duplicates_are_not_counted_as_duplicates(tmp_path: Path, duck) -> None:
+    """A duplicate pair is removed by the quarantine before dedupe, not by the duplicate check."""
+    root = tmp_path / "quarantined-duplicates"
+    bad = bronze_row(observed_at=datetime(2026, 11, 14, 9, 0), journey_id="bad", duration_minutes=-1)
+    write_bronze(root / "day=01", [bronze_row(journey_id="good"), bad, dict(bad)], schema_version=2)
+    source = str(root / "**" / "*.parquet")
+    target = tmp_path / "silver-quarantined-duplicates"
+    stats = run_build(source, target)
+
+    assert stats.rows_in == 3
+    assert stats.rows_out == 1
+    assert stats.quarantined_rows == 2
+    assert stats.duplicates_removed == 0
+    assert violations_for(duck, Built(stats=stats, target=target), source) == []
+
+
+def test_quarantine_cap_boundary() -> None:
+    assert quality.quarantine_violation(constants.MAX_QUARANTINE_ROWS) is None
+    violation = quality.quarantine_violation(constants.MAX_QUARANTINE_ROWS + 1)
+    assert violation is not None
+    assert violation.check == "too many quarantined rows"
+
+
+def test_all_rows_quarantined_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "all-quarantined"
+    write_bronze(root / "day=01", [bronze_row(duration_minutes=-1)], schema_version=2)
+    source = str(root / "**" / "*.parquet")
+
+    with pytest.raises(quality.QualityError, match="no rows left after quarantine"):
+        run_build(source, tmp_path / "silver-all-quarantined")
+
+
+def test_quarantine_cap_is_enforced(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "quarantine-cap"
+    write_bronze(
+        root / "day=01",
+        [bronze_row(journey_id="good"), bronze_row(journey_id="bad-1"), bronze_row(journey_id="bad-2")],
+        schema_version=2,
+    )
+    # Make both of the extra rows impossible without changing the good one.
+    table = pq.read_table(root / "day=01" / "batch_2.parquet")
+    rows = {row["journey_id"]: row for row in table.to_pylist()}
+    rows["bad-1"]["duration_minutes"] = -1
+    rows["bad-2"]["duration_minutes"] = -2
+    pq.write_table(
+        pa.Table.from_pylist(list(rows.values()), schema=table.schema),
+        root / "day=01" / "batch_2.parquet",
+    )
+
+    monkeypatch.setattr(quality, "MAX_QUARANTINE_ROWS", 1)
+    source = str(root / "**" / "*.parquet")
+    target = tmp_path / "silver-quarantine-cap"
+    with pytest.raises(quality.QualityError, match="too many quarantined rows"):
+        run_build(source, target)
+    assert not target.exists()
+
+
+def test_quality_gate_reports_too_many_quarantined_rows(build, duck, bronze_glob: str) -> None:
+    built = build()
+    report = quality.check(
+        duck,
+        bronze_glob=bronze_glob,
+        silver_glob=str(built.target / "**" / "*.parquet"),
+        quarantined_rows=constants.MAX_QUARANTINE_ROWS + 1,
+    )
+    assert "too many quarantined rows" in names(list(report.violations))
+
+
+def test_impossible_duration_in_silver_is_still_rejected(build, duck, bronze_glob: str, tmp_path: Path) -> None:
+    """If the transform filter regresses, the gate must reject the published row."""
+    built = build()
+    source_file = next(built.target.glob("departure_year=2026/departure_month=11/*.parquet"))
+    table = pq.read_table(source_file)
+    rows = table.to_pylist()
+    # The partition also holds the v1 rows, whose observations predate the cutoff; pick the
+    # post-fix v2 row whose duration the gate is supposed to protect.
+    row = next(row for row in rows if row["journey_id"] == "journey-a")
+    row["duration_minutes"] = 0
+    regressed = tmp_path / "silver-regressed-duration" / "departure_year=2026" / "departure_month=11"
+    regressed.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), regressed / "data.parquet")
+
+    report = quality.check(
+        duck,
+        bronze_glob=bronze_glob,
+        silver_glob=str(tmp_path / "silver-regressed-duration" / "**" / "*.parquet"),
+    )
+    assert "impossible duration after the fix" in names(list(report.violations))
 
 
 def test_negative_v1_transfers_are_rejected(tmp_path: Path, duck) -> None:

@@ -122,9 +122,14 @@ then.
 2. Check the analytics log group for the build id, stage and error type; the pointer is unchanged.
    A missing-object error can mean a compactor run deleted a listed `batch_*` file; wait for
    compaction to finish and rerun without overlapping it.
-3. Re-run the weekly build with `aws lambda invoke --invocation-type Event`, or temporarily edit the
+3. `too many quarantined rows` means the cumulative count over permanent bronze exceeded 100.
+   Rerunning cannot clear it: inspect the rows and repair them, or raise `MAX_QUARANTINE_ROWS` in a
+   reviewed change and redeploy. Deploy the scraper guard before the analytics image so new rows do
+   not consume the remaining budget. `no rows left after quarantine` means the corpus contained
+   only quarantined rows.
+4. Re-run the weekly build with `aws lambda invoke --invocation-type Event`, or temporarily edit the
    schedule to fire once.
-4. A failed report query blocks publish by design; a failed report write after publish is logged and
+5. A failed report query blocks publish by design; a failed report write after publish is logged and
    does not roll back the build.
 
 ### Quality warning
@@ -148,6 +153,8 @@ then.
   alert topic as described in [deployment.md](deployment.md#post-deploy-verification).
 - After the first weekly silver run, inspect `silver/_latest.json`,
   `silver/builds/<id>/_manifest.json` and `silver/quality/_latest.json`.
+- The first build after the quarantine change should report `quarantined_rows=2`, the rows from the
+  2026-11-29 failure; a higher count means the predicate caught a new class.
 - Confirm the healthy baseline is `status: ok` and no quality warning was sent.
 - Keep the manual `Zero-Spend Budget` until a real Budgets notification arrives.
 

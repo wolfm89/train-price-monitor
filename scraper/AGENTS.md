@@ -29,6 +29,9 @@ human-only AWS deploy (it builds the bundles first); the Floci deploy below is a
 - `due_key` is `<tier rank>#<next_scrape_at>`; the index is `status` + `due_key`. Keep the prefix and
   the tier order when changing scheduling, otherwise near departures stop winning.
 - Targets whose departure day has passed are deleted instead of scraped.
+- An itinerary whose computed duration is not between 1 and 3,000 minutes is malformed and is
+  dropped before Parquet; do not remove this guard without replacing it. Silver quarantines the
+  rows already written.
 - TTD intervals are FAR (over 30 days) 16 d ± 2 d, MID (7–30 days) 8 d ± 1 d, NEAR (under 7 days)
   24 h ± 3 h. Keep jitter and the final-window clamp unless you re-measure DB load.
 - **Compactor** runs at 03:00 UTC, merges the previous day's `batch_*` files into `daily_*`, verifies

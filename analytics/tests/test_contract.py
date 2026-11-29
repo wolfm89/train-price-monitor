@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from tpm_analytics.silver import config as config_module
-from tpm_analytics.silver import manifest
+from tpm_analytics.silver import constants, manifest
 from tpm_analytics.silver.config import QUALITY_EVENT, STAGES, load_config
 from tpm_analytics.silver.handler import failure_message
 from tpm_analytics.silver.report import pointer_key, report_key
@@ -49,6 +49,7 @@ def test_quality_contract_and_thresholds_are_pinned() -> None:
         "silver_quality_failed",
     )
     assert (quality.window_days, quality.baseline_days) == (7, 28)
+    assert (constants.MAX_DURATION_MINUTES, constants.MAX_QUARANTINE_ROWS) == (3000, 100)
     assert (
         quality.final_7d_coverage_min,
         quality.final_24h_coverage_min,

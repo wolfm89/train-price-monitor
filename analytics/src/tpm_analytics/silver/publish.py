@@ -199,6 +199,10 @@ def publish(
     if previous is not None and previous.rows_in and stats.rows_in < previous.rows_in * 0.9:
         raise ValueError(f"corpus shrank from {previous.rows_in} to {stats.rows_in} rows; refusing to publish")
 
+    publish_warnings = list(warnings)
+    if previous is not None and stats.quarantined_rows > previous.quarantined_rows:
+        publish_warnings.append(f"quarantined rows grew {previous.quarantined_rows} -> {stats.quarantined_rows}")
+
     sql_sha, stations_sha, constants_sha = asset_hashes()
     transform_version = transform_version or f"sql-{sql_sha[:12]}"
     uploaded: list[BuildFile] = []
@@ -229,6 +233,7 @@ def publish(
             rows_in=stats.rows_in,
             rows_out=stats.rows_out,
             duplicates_removed=stats.duplicates_removed,
+            quarantined_rows=stats.quarantined_rows,
             partitions=stats.partitions,
             duration_seconds=stats.duration_seconds,
             transform_version=transform_version,
@@ -236,7 +241,7 @@ def publish(
             sql_sha256=sql_sha,
             stations_sha256=stations_sha,
             constants_sha256=constants_sha,
-            warnings=tuple(warnings),
+            warnings=tuple(publish_warnings),
             files=tuple(uploaded),
         )
         key = manifest_key(prefix, build_id)
@@ -259,7 +264,7 @@ def publish(
             _delete_quietly(store, written_keys)
         raise
 
-    emitted = list(warnings)
+    emitted = list(publish_warnings)
     try:
         deleted = retain(store, prefix=prefix, keep=keep)
     except Exception as error:

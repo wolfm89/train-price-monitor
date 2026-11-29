@@ -133,6 +133,64 @@ describe('buildRows', () => {
     assert.equal(row.query_mode, 'bestprice');
   });
 
+  it('drops a journey whose last leg arrives before the first leg departs', () => {
+    // The 2026-11-27 Mannheim–Stuttgart S3 + ICE 777 response stored departure
+    // 01:11 and arrival 00:07; a negative duration must never reach bronze.
+    const legs = [
+      trainLeg({ dep: '2026-11-28T01:11:00Z', arr: '2026-11-28T01:40:00Z', name: 'S3', product: 'S' }),
+      trainLeg({ dep: '2026-11-28T02:10:00Z', arr: '2026-11-28T00:07:00Z', name: 'ICE 777', product: 'ICE' }),
+    ];
+
+    assert.deepEqual(rows(legs, undefined), []);
+  });
+
+  it('drops a journey whose arrival equals its departure', () => {
+    const legs = [trainLeg({ dep: '2026-11-12T08:00:00Z', arr: '2026-11-12T08:00:00Z' })];
+
+    assert.deepEqual(rows(legs, undefined), []);
+  });
+
+  it('drops a sub-30-second journey that rounds to a zero duration', () => {
+    const legs = [trainLeg({ dep: '2026-11-12T08:00:00Z', arr: '2026-11-12T08:00:20Z' })];
+
+    assert.deepEqual(rows(legs, undefined), []);
+  });
+
+  it('drops a journey whose duration exceeds the 50-hour sanity bound', () => {
+    const legs = [trainLeg({ dep: '2026-11-12T08:00:00Z', arr: '2026-11-14T11:00:00Z' })];
+
+    assert.deepEqual(rows(legs, undefined), []);
+  });
+
+  it('keeps valid journeys when one itinerary in the response is malformed', () => {
+    const good = [trainLeg({ dep: '2026-11-12T08:00:00Z', arr: '2026-11-12T10:00:00Z', name: 'ICE 1' })];
+    const bad = [
+      trainLeg({ dep: '2026-11-28T01:11:00Z', arr: '2026-11-28T01:40:00Z', name: 'S3', product: 'S' }),
+      trainLeg({ dep: '2026-11-28T02:10:00Z', arr: '2026-11-28T00:07:00Z', name: 'ICE 777', product: 'ICE' }),
+    ];
+    const built = buildRows(
+      [journey(good, 49.99), journey(bad, undefined)],
+      2,
+      '8011160-8000261',
+      '8011160',
+      'Berlin Hbf',
+      '8000261',
+      'München Hbf',
+      observedAt
+    );
+
+    assert.deepEqual(
+      built.map((row) => row.train_number),
+      ['ICE 1']
+    );
+  });
+
+  it('keeps an overnight itinerary whose arrival is on the next day', () => {
+    const [row] = rows([trainLeg({ dep: '2026-11-12T23:50:00Z', arr: '2026-11-13T01:00:00Z' })], 49.99);
+
+    assert.equal(row.duration_minutes, 70);
+  });
+
   it('labels from the rail leg when a bus feeds the train, but counts the bus as a transfer', () => {
     const legs = [
       busLeg('2026-11-12T08:00:00Z', '2026-11-12T08:40:00Z'),

@@ -19,6 +19,7 @@ def stats_for(rows: int = 6, *, verified: bool = True) -> BuildStats:
         rows_in=rows,
         rows_out=rows,
         duplicates_removed=0,
+        quarantined_rows=0,
         partitions=2,
         duration_seconds=1.5,
         verified=verified,
@@ -67,6 +68,50 @@ def test_publish_writes_files_manifest_and_pointer(build, tmp_path: Path) -> Non
     pointer = Pointer.from_json(store.get_bytes(pointer_key("silver")))
     assert pointer.build_id == build_id
     assert pointer.manifest == manifest_key("silver", build_id)
+
+
+def test_manifest_records_quarantined_rows(build, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    built = build()
+    store = LocalObjectStore(tmp_path / "bucket")
+    publish_one(
+        store,
+        Built(stats=replace(built.stats, rows_in=8, rows_out=6, quarantined_rows=2), target=built.target),
+        "20260101T000000Z-abcdef01",
+    )
+
+    manifest = BuildManifest.from_json(store.get_bytes(manifest_key("silver", "20260101T000000Z-abcdef01")))
+    assert manifest.manifest_version == 3
+    assert manifest.quarantined_rows == 2
+
+
+def test_quarantine_growth_is_recorded(build, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    built = build()
+    store = LocalObjectStore(tmp_path / "bucket")
+
+    def publish_with(build_id: str, quarantined: int):
+        return publish(
+            store,
+            build_id=build_id,
+            local_dir=built.target,
+            stats=replace(built.stats, quarantined_rows=quarantined),
+            source=built.stats.source,
+            source_files=(),
+            prefix="silver",
+            transform_version="test",
+            duckdb_version="2.0.0",
+        )
+
+    first = publish_with("20260101T000000Z-aaaaaaaa", 0)
+    second = publish_with("20260102T000000Z-bbbbbbbb", 2)
+
+    assert not any("quarantined rows grew" in warning for warning in first.warnings)
+    assert any("quarantined rows grew 0 -> 2" in warning for warning in second.warnings)
+    manifest = BuildManifest.from_json(store.get_bytes(manifest_key("silver", "20260102T000000Z-bbbbbbbb")))
+    assert any("quarantined rows grew 0 -> 2" in warning for warning in manifest.warnings)
 
 
 def test_pointer_only_moves_after_the_build_is_readable(build, tmp_path: Path) -> None:

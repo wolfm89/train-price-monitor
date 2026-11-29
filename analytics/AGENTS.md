@@ -57,6 +57,10 @@ Use `uv` and the committed `uv.lock`; never `pip install` ad hoc and never add a
 - Normalise v1/v2 semantics before adding features: `transfers_raw` keeps the bronze value while
   `transfers_actual` halves v1 counts; load factors use ordinals; v1 defaults are backfilled;
   duplicates use the compactor key.
+- Post-fix impossible-duration rows (non-positive, over 3,000 minutes, or arrival at or before
+  departure) are quarantined, not published. The predicate lives in `constants.py` and is shared by
+  the transform, the build accounting and the gate; the manifest records the count and the gate
+  refuses more than 100. Do not add another silent filter to the transform.
 - All calendar fields and `timetable_period` use `Europe/Berlin` local time. The timetable boundary
   is a hand-maintained constant in `src/tpm_analytics/silver/constants.py`
   (`TIMETABLE_BOUNDARY` / `TIMETABLE_REVIEW_AFTER`). `silver.sql` receives it as a template value,

@@ -81,6 +81,13 @@ uv run python -m tpm_analytics.silver.build \
   --target /tmp/silver
 ```
 
+Post-fix rows with an impossible planned duration (non-positive, over 3,000 minutes, or an arrival
+at or before departure) are quarantined: they are counted, excluded from the published build, and
+never counted as duplicates. The build fails if more than 100 are quarantined, so a systematic
+regression cannot silently remove a meaningful share of the corpus. Pre-cutoff rows are kept
+unchanged: the observation-era cutoff predates this arrival guard and marks the historical v1
+era, not a duration guarantee.
+
 The output is Hive-partitioned by `departure_year`/`departure_month`, ZSTD-compressed. ZSTD is the
 measured choice: on a 4.4M-row partition it produced 127 MB against 169 MB for snappy, 142 MB for
 gzip and 171 MB for lz4, at 5.9 s write time versus 4.6 s for snappy; full-column reads were equal
@@ -128,9 +135,10 @@ silver/_latest.json
 ```
 
 - The **manifest** records `build_id`, the source glob and the exact object list that was read,
-  rows in/out, duplicates removed, partitions, duration, transform version, DuckDB version,
-  SHA-256 of the SQL, station dimension and constants, the handler warnings, and every output
-  file with its size. The bucket
+  rows in/out, duplicates removed, quarantined rows, partitions, duration, transform version,
+  DuckDB version, SHA-256 of the SQL, station dimension and constants, the handler warnings, and
+  every output file with its size. Manifest version 3 adds `quarantined_rows`; the reader still
+  accepts version 2 and defaults the field to zero. The bucket
   comes from the store that wrote the bytes, so it cannot disagree with them. An empty
   `TRANSFORM_VERSION` falls back to the SQL hash, so provenance is never blank.
 - The **pointer** is written last, after the manifest is read back and every file is present with
@@ -144,7 +152,8 @@ silver/_latest.json
   consistent manifest, never deletes the build the pointer names, and only deletes a complete
   build once it is a day old. A manifest that cannot be read is never deleted.
 - **Refusals:** a corpus that shrank by more than 10 % against the pointed-at build, more than
-  0.01 % removed rows, or removed rows that are not exactly the duplicates in bronze.
+  0.01 % removed rows, removed rows that are not exactly the duplicates in eligible bronze, or
+  more than 100 quarantined rows. Quarantined rows are subtracted before the duplicate accounting.
 - The handler ignores the event: source, bucket, prefix, sizing, alert topic and log group come from
   the environment (`SILVER_BUCKET`, `SILVER_PREFIX`, `BRONZE_SOURCE`, `SILVER_THREADS`,
   `SILVER_MEMORY_LIMIT`, `SILVER_MAX_TEMP_SIZE`, `SILVER_KEEP`, `TRANSFORM_VERSION`,
@@ -250,7 +259,12 @@ The report is `report_version: 1` and has this shape:
     "load_factor_null_rate_max": 0.35
   },
   "violations": [{ "metric": "...", "value": 0.0, "threshold": 0.0, "message": "..." }],
-  "build": { "manifest": "silver/builds/<id>/_manifest.json", "rows_out": 0, "partitions": 8 }
+  "build": {
+    "manifest": "silver/builds/<id>/_manifest.json",
+    "rows_out": 0,
+    "quarantined_rows": 0,
+    "partitions": 8
+  }
 }
 ```
 
@@ -563,6 +577,9 @@ column as `features`, `candidate_feature` (study-only), `labels` or `audit`;
   (`train_number`, `dbweb`, `bestprice`).
 - Duplicate observations (same compactor key) are collapsed to one row. The historical corpus has
   1,164 such rows, from days whose batch files outlived their daily file.
+- Post-cutoff rows with an impossible duration or arrival are quarantined before dedupe; they are
+  counted in `quarantined_rows`, excluded from the build, and not treated as duplicates. The
+  observation-era cutoff predates this guard, so pre-cutoff history is kept unchanged.
 - Odd v1 `transfers` values (370 rows in the historical corpus) become a NULL `transfers_actual`:
   the old poller counted every leg including footways, and an odd count cannot be halved exactly.
 - `timetable_period` is derived from the departure date, not from the deploy. `TIMETABLE_BOUNDARY`

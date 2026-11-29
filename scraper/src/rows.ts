@@ -10,6 +10,8 @@ const SOURCE_PROFILE = 'dbnav';
 /** Rows written before the Navigator switch recorded the web profile. */
 const LEGACY_SOURCE_PROFILE = 'dbweb';
 const QUERY_MODE = 'bestprice';
+/** Matches the silver quarantine bound: 50 hours is impossible on the DB network. */
+const MAX_DURATION_MINUTES = 3000;
 
 /** db-vendo-client adds this to `Line`; the shared types do not know it. */
 type TrainLine = Line & { productName?: string };
@@ -156,11 +158,15 @@ export function buildRows(
     // `new Date('garbage')` is truthy with a NaN time; it would poison the
     // duration and days-to-departure and throw in the journey hash.
     if (Number.isNaN(depPlanned.getTime()) || Number.isNaN(arrPlanned.getTime())) continue;
+    const durationMinutes = Math.round((arrPlanned.getTime() - depPlanned.getTime()) / 60_000);
+    // An itinerary whose last leg arrives before the first leg departs is
+    // malformed (a missing date or an inconsistent upstream response). Rounding
+    // can also turn a sub-30-second gap into zero, and a mis-parsed date can
+    // stretch the trip past 50 hours; all three are rejected here.
+    if (durationMinutes <= 0 || durationMinutes > MAX_DURATION_MINUTES) continue;
     // The day's response can still contain journeys that already left; writing
     // them would put a negative days_to_departure into the dataset.
     if (depPlanned.getTime() <= observedAt.getTime()) continue;
-
-    const durationMinutes = Math.round((arrPlanned.getTime() - depPlanned.getTime()) / 60_000);
     const daysToDeparture = (depPlanned.getTime() - observedAt.getTime()) / (24 * 60 * 60 * 1000);
 
     // Label from the first rail leg; a connection that starts with a

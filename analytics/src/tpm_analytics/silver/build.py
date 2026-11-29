@@ -98,6 +98,7 @@ def render_sql(
         "{{TIMETABLE_CURRENT}}": constants.TIMETABLE_CURRENT,
         "{{DENSE_ERA_CUTOFF}}": constants.DENSE_ERA_CUTOFF,
         "{{OBSERVATION_ERA_CUTOFF}}": constants.OBSERVATION_ERA_CUTOFF,
+        "{{QUARANTINE_PREDICATE}}": constants.QUARANTINE_PREDICATE,
         "{{DEDUPE_KEY}}": ", ".join(constants.DEDUPE_KEY),
     }
     sql = sql_path.read_text(encoding="utf-8")
@@ -172,10 +173,31 @@ def run_build(
             secret=s3,
         )
         source_sql = bronze_source(connection, source)
-        rows_in = scalar(connection, f"SELECT count(*) FROM {source_sql}")
-        LOGGER.info("build scan rows_in=%s", rows_in)
+        # One scan: count(*) is metadata-only, but the filtered count reads the duration and
+        # timetable columns, so splitting the two would scan the corpus twice.
+        counts = connection.execute(
+            "SELECT count(*), count(*) FILTER (WHERE "
+            f"COALESCE({constants.QUARANTINE_PREDICATE}, FALSE)) FROM {source_sql}"
+        ).fetchone()
+        if counts is None:
+            raise RuntimeError("source count returned no row")
+        rows_in, quarantined_rows = int(counts[0]), int(counts[1])
         if rows_in == 0:
             raise EmptyCorpusError(f"source {source!r} matched no rows")
+        valid_rows_in = rows_in - quarantined_rows
+        LOGGER.info("build scan rows_in=%s quarantined=%s", rows_in, quarantined_rows)
+        if valid_rows_in == 0:
+            raise quality.QualityError(
+                [
+                    quality.Violation(
+                        "no rows left after quarantine",
+                        f"{quarantined_rows} of {rows_in} rows quarantined",
+                    )
+                ]
+            )
+        if verify and (violation := quality.quarantine_violation(quarantined_rows)) is not None:
+            raise quality.QualityError([violation])
+        valid_source_sql = f"(SELECT * FROM {source_sql} WHERE NOT COALESCE({constants.QUARANTINE_PREDICATE}, FALSE))"
         result = connection.execute(
             render_sql(
                 sql_path,
@@ -187,15 +209,24 @@ def run_build(
         column_names = [column[0] for column in (result.description or [])]
         written = result.fetchall()
         rows_out, partitions = parse_copy_stats(column_names, written)
-        duplicates_removed = rows_in - rows_out
+        if rows_out > valid_rows_in:
+            raise quality.QualityError(
+                [
+                    quality.Violation(
+                        "row accounting",
+                        f"{rows_out} written from {valid_rows_in} eligible rows",
+                    )
+                ]
+            )
+        duplicates_removed = valid_rows_in - rows_out
         silver_glob = str(partial / "**" / "*.parquet")
-        allowed = max(constants.MAX_DUPLICATE_ABSOLUTE, int(rows_in * constants.MAX_DUPLICATE_SHARE))
-        if verify and rows_in and duplicates_removed > allowed:
+        allowed = max(constants.MAX_DUPLICATE_ABSOLUTE, int(valid_rows_in * constants.MAX_DUPLICATE_SHARE))
+        if verify and duplicates_removed > allowed:
             raise quality.QualityError(
                 [
                     quality.Violation(
                         "too many duplicates removed",
-                        f"{duplicates_removed} of {rows_in} rows; the dedupe key may be too coarse",
+                        f"{duplicates_removed} of {valid_rows_in} eligible rows; the dedupe key may be too coarse",
                     )
                 ]
             )
@@ -212,7 +243,7 @@ def run_build(
             expected_duplicates = scalar(
                 connection,
                 "SELECT coalesce(sum(n - 1), 0) FROM ("
-                f"SELECT {key_sql}, count(*) AS n FROM {source_sql} "
+                f"SELECT {key_sql}, count(*) AS n FROM {valid_source_sql} "
                 "GROUP BY ALL HAVING count(*) > 1)",
             )
             if expected_duplicates != duplicates_removed:
@@ -231,6 +262,7 @@ def run_build(
                 silver_glob=silver_glob,
                 bronze_rows=rows_in,
                 expected_rows=rows_out,
+                quarantined_rows=quarantined_rows,
             )
             violations = list(report.violations)
             if report.rows != rows_out:
@@ -240,9 +272,10 @@ def run_build(
                 violations.append(quality.Violation("partition count != directories", f"{partitions} != {on_disk}"))
             quality.raise_for_violations(violations)
             LOGGER.info(
-                "build verified rows_out=%s duplicates_removed=%s partitions=%s",
+                "build verified rows_out=%s duplicates_removed=%s quarantined_rows=%s partitions=%s",
                 rows_out,
                 duplicates_removed,
+                quarantined_rows,
                 partitions,
             )
         # Close the engine before touching the directory tree: Windows keeps a handle on open files.
@@ -265,6 +298,7 @@ def run_build(
         rows_in=rows_in,
         rows_out=rows_out,
         duplicates_removed=duplicates_removed,
+        quarantined_rows=quarantined_rows,
         partitions=partitions,
         duration_seconds=round(time.perf_counter() - started, 3),
         verified=verify,

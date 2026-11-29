@@ -38,6 +38,8 @@ scraper only writes `prices/`.
 - Deletes targets whose departure day has passed instead of scraping them.
 - Makes two API calls per target to the DB Vendo bestprice endpoint (1st and 2nd class).
 - Extracts journey data (price, duration, transfers, load factor) and writes Parquet to S3.
+  Journeys whose planned duration is not between 1 and 3,000 minutes are skipped, so a malformed
+  upstream itinerary cannot write an impossible duration.
 - Reschedules each target based on its updated TTD tier after a successful scrape.
 - Handles rate limits (429) with a 5-minute retry backoff, and ends the batch on `DbThrottledError`.
 - Ships as a **Docker Lambda** with the pre-built ESM bundle (no build inside the container). The
@@ -94,7 +96,7 @@ S3 key layout: `prices/year={YYYY}/month={MM}/day={DD}/batch_{epoch}_{random}.pa
 | `train_type`          | STRING      | First rail leg, e.g. ICE, IC                                             |
 | `train_number`        | STRING      | First rail leg                                                           |
 | `transfers`           | INT32       | Vehicle legs − 1 (v1 counted footways, so it is about 2× the real count) |
-| `duration_minutes`    | INT32       | Total journey duration                                                   |
+| `duration_minutes`    | INT32       | Total journey duration; 1–3,000 in rows written after the guard          |
 | `days_to_departure`   | DOUBLE      | Days between observation and departure                                   |
 | `fare_lowest_eur`     | DOUBLE/null | Lowest available fare; null means no fare was offered (v2)               |
 | `load_factor`         | STRING/null | db-vendo vocabulary; v1 collapsed `low-to-medium`/`exceptionally-high`   |
