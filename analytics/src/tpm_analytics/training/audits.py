@@ -579,12 +579,23 @@ def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) ->
     )
     connection.execute(
         """
+        CREATE OR REPLACE TEMP TABLE v2self_rekey_base AS
+        SELECT DISTINCT series_key, base_series_key
+        FROM v2self_obs_rekeyed
+        """
+    )
+    # Links use rekeyed names (``X`` or ``X#rN``); the ids are on the canonical rows.
+    connection.execute(
+        """
         CREATE OR REPLACE TEMP TABLE v2self_series_ids AS
         SELECT
-            series_key,
-            arg_min(journey_id, observed_at) AS first_id,
-            arg_max(journey_id, observed_at) AS last_id
-        FROM v2self_canonical
+            r.series_key,
+            arg_min(c.journey_id, r.observed_at) AS first_id,
+            arg_max(c.journey_id, r.observed_at) AS last_id
+        FROM v2self_obs_rekeyed r
+        JOIN v2self_canonical c
+          ON c.series_key = r.base_series_key
+         AND c.observed_at = r.observed_at
         GROUP BY 1
         """
     )
@@ -594,10 +605,14 @@ def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) ->
         SELECT
             l.predecessor,
             l.successor,
+            pb.base_series_key AS predecessor_base,
+            sb.base_series_key AS successor_base,
             p.last_id AS predecessor_last_id,
             s.first_id AS successor_first_id,
             p.last_id = s.first_id AS same_id
         FROM v2self_links l
+        LEFT JOIN v2self_rekey_base pb ON pb.series_key = l.predecessor
+        LEFT JOIN v2self_rekey_base sb ON sb.series_key = l.successor
         LEFT JOIN v2self_series_ids p ON p.series_key = l.predecessor
         LEFT JOIN v2self_series_ids s ON s.series_key = l.successor
         """
@@ -637,9 +652,9 @@ def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) ->
             ),
             (
                 SELECT count(*) FROM v2self_id_seq s
-                JOIN v2self_links l
-                  ON l.predecessor = s.series_key
-                 AND l.successor = s.next_series
+                JOIN v2self_link_ids l
+                  ON l.predecessor_base = s.series_key
+                 AND l.successor_base = s.next_series
                 WHERE s.next_series IS NOT NULL
                   AND s.next_series <> s.series_key
             )

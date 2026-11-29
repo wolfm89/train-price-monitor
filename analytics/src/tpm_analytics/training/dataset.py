@@ -357,6 +357,10 @@ def _create_views(
     protocol = config.protocol
     label = config.label
     resample = config.resample
+    if forward and protocol.forward_end.isoformat() >= OBSERVATION_ERA_CUTOFF[:10]:
+        raise DatasetError(
+            "forward window must end before the v2 cutover; a post-cutover forward window cannot be a v1 forward cohort"
+        )
     grid = label.headroom_pct
     bucket_expr = _hash_bucket("concat_ws('|', series_key, CAST(observed_at AS VARCHAR))", len(grid))
     headroom_expr = _headroom_case("bucket", grid)
@@ -588,6 +592,7 @@ def _create_views(
         CREATE OR REPLACE TEMP VIEW unpriced_checks AS
         SELECT DISTINCT
             journey_id,
+            service_class,
             {series_key_sql()} AS series_key,
             observed_at
         FROM {source_sql}
@@ -902,6 +907,7 @@ def _create_views(
                     OR EXISTS (
                         SELECT 1 FROM unpriced_checks l
                         WHERE l.observed_at = c.check_at
+                          AND l.service_class = n.service_class
                           AND (
                             l.series_key = n.series_key
                             OR (n.journey_id IS NOT NULL AND l.journey_id = n.journey_id)
@@ -1459,12 +1465,12 @@ def _profile(
             ttd_band AS band,
             count(*) FILTER (WHERE label_observed) AS labelled_rows,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE censor_reason IS NOT NULL) AS censored,
+            count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (
-                WHERE censor_reason IS NOT NULL AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_observed,
             avg(breached_within_24h) FILTER (
-                WHERE censor_reason IS NOT NULL AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_within_day_rate,
             avg(breached_within_24h) FILTER (
                 WHERE label_observed AND breached_within_24h IS NOT NULL
@@ -1484,12 +1490,12 @@ def _profile(
             observation_week AS week,
             count(*) FILTER (WHERE label_observed) AS labelled_rows,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE censor_reason IS NOT NULL) AS censored,
+            count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (
-                WHERE censor_reason IS NOT NULL AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_observed,
             avg(breached_within_24h) FILTER (
-                WHERE censor_reason IS NOT NULL AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_within_day_rate,
             avg(breached_within_24h) FILTER (
                 WHERE label_observed AND breached_within_24h IS NOT NULL

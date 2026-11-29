@@ -210,11 +210,13 @@ v2-only and mixed-schema input.
   hash.
 - The label is the **next-day fare**: the chain's fare at the route-day check closest to
   `t + 24 h` inside 20-28 h and before departure. Eligibility depends only on the route-day scrape
-  grid. Censoring is one of `no_check`, `not_listed`, `fare_lost` or `unpriced_snapshot`; a chain
+  grid. Censor reasons are `no_check`, `not_listed`, `fare_lost` and `unpriced_snapshot`;
+  `censored` counts eligible rows without a label, so `no_check` is not in that count. A chain
   missing at the check is `not_listed`, not a negative. `fare_lost` is a v2 listed-without-fare
   check after the priced snapshot; it is false in v1 and NULL when the check is not listed.
-  `never_priced` is a source-level audit state (an id with no priced observation), not a per-row
-  censor: a labelled row's priced snapshot is itself the prior priced observation.
+  `unpriced_snapshot` is reserved until the panel admits unpriced snapshots. `never_priced` is a
+  source-level audit state (an id with no priced observation), not a per-row censor: a labelled
+  row's priced snapshot is itself the prior priced observation.
   `label_observed` also requires a priced snapshot.
   `label_window_end` is the check time and is at most `t + 28 h`.
 - Fares are compared as integer cents with the one shared definition in

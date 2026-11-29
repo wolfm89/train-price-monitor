@@ -526,10 +526,12 @@ provenance; artifacts stay in the ignored `analytics/artifacts/<run_id>/`.
 
 The label is the **next-day fare**: the journey chain's fare at the route-day check closest to
 `t + 24 h` inside 20-28 h, before departure. A row is eligible when that check scrape exists; the
-label is the chain fare at it. Censoring distinguishes `no_check`, `not_listed`, `fare_lost`
-and `unpriced_snapshot`; a missing chain at the check is `not_listed`, not a negative, and
-`fare_lost` is a v2 listed-without-fare check after the priced snapshot. `never_priced` is a
-source-level audit state (an id with no priced observation); it is not a per-row censor.
+label is the chain fare at it. Censor reasons are `no_check`, `not_listed`, `fare_lost` and
+`unpriced_snapshot`; `censored` counts eligible rows without a label, so `no_check` is not in it.
+A missing chain at the check is `not_listed`, not a negative, and `fare_lost` is a v2
+listed-without-fare check after the priced snapshot. `unpriced_snapshot` is reserved until the
+panel admits unpriced snapshots. `never_priced` is a source-level audit state (an id with no
+priced observation); it is not a per-row censor.
 `label_observed` also requires a priced snapshot. Fares and current prices are compared as integer cents
 (`check_cents * 100 >= price_cents * (100 + headroom)`), so a fare exactly on the limit counts as
 reached and the SQL and numpy paths share one definition. `label_window_end` is the check time and

@@ -834,8 +834,10 @@ def _report(
         "is measured as a **train-number inconsistency** on the same itinerary, not a time shift; "
         "the denominator is all `(journey_id, service_class)` pairs. `ids with both classes` is "
         "expected because the id is class-independent; `never-priced ids` is a source-level count "
-        "(a labelled row's priced snapshot is itself the prior priced observation). `v2 days` is "
-        "inclusive calendar days, not elapsed time.\n\n" + v2_identity_table
+        "(a labelled row's priced snapshot is itself the prior priced observation). `journey ids` "
+        "is the raw count before the per-scrape collapse; ids that appear only in a collapsed "
+        "same-scrape duplicate are not in the window metrics. `v2 days` is inclusive calendar "
+        "days, not elapsed time.\n\n" + v2_identity_table
         if v2_identity
         else "No v2 rows are present in the source; the v2-internal identity audit is omitted."
     )
@@ -1236,8 +1238,9 @@ def _report(
 A row is **eligible** when its route-day scrape grid has a check between 20 h and 28 h after the
 snapshot, before departure. The label is the chain's fare at the check closest to `t + 24 h`; a
 missing chain at that scrape censors the row (`not_listed`) rather than becoming a negative.
-`no_check` rows are ineligible, so the reason columns are not a partition of `censored`.
-`unpriced_snapshot` and `fare_lost` are dormant in the v1 panel (priced-only); they become
+`censored` counts eligible rows without a label; `no_check` rows are ineligible, so they are not
+in that count. `unpriced_snapshot` is reserved until the panel admits unpriced snapshots; the
+current panel filters to priced snapshots. `fare_lost` is dormant in the v1 panel and becomes
 reachable with the v2 panel. A journey that was never priced has no snapshot row and is counted by
 the source-level identity audit. The R24 columns are defined
 only for 24 h-7 d and use the separate within-24 h maximum diagnostic.

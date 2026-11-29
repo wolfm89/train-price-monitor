@@ -2350,6 +2350,95 @@ def test_v2_identity_audit_counts_ids_in_both_classes(tmp_path: Path) -> None:
     assert audit["journey_id_class_multi_series"] == 0
 
 
+def test_v2_identity_audit_counts_rekeyed_chain_links(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 25, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 17, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 10, 0),
+            departure=departure,
+            arrival_planned=departure + timedelta(hours=4, minutes=16),
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 20, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 21, 10, 0),
+            departure=departure,
+            arrival_planned=departure + timedelta(hours=4, minutes=32),
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["v2_chain_links"] == 3
+    assert audit["v2_links_with_ids"] == audit["v2_chain_links"]
+    assert audit["v2_links_crossing_id"] == 0
+    assert audit["v2_id_continuations_linked"] == 3
+
+
+def test_forward_window_after_v2_cutover_fails(tmp_path: Path) -> None:
+    source = tmp_path / "forward.parquet"
+    _write_silver(source, _rows())
+    config = load_config(_config(tmp_path))
+    config = replace(
+        config,
+        protocol=replace(
+            config.protocol,
+            forward_start=date(2026, 11, 1),
+            forward_end=date(2026, 11, 20),
+            forward_sample_rate=1.0,
+        ),
+    )
+    connection = duckdb.connect()
+    try:
+        with pytest.raises(DatasetError, match="forward window must end before the v2 cutover"):
+            build_dataset(
+                connection,
+                SourceSpec(glob=str(source), label="forward", build_id="forward", manifest_sha256=None),
+                config,
+                tmp_path / "forward-run",
+                run_id="forward",
+                write_splits=False,
+                forward=True,
+            )
+    finally:
+        connection.close()
+
+
 def test_temp_peak_sampler_records_growth(tmp_path: Path) -> None:
     directory = tmp_path / "duckdb-tmp"
     directory.mkdir()
@@ -7059,6 +7148,9 @@ def test_cli_profile_and_full_run(tmp_path: Path) -> None:
     assert "a24" in profile_json["profile"]
     assert profile_json["profile"]["label_era"]
     assert profile_json["profile"]["label_week"]
+    label_censored = {(item["split"], item["band"]): item["censored"] for item in profile_json["profile"]["label"]}
+    for item in profile_json["profile"]["censored_band"]:
+        assert item["censored"] == label_censored[(item["split"], item["band"])]
     assert all("successor_60" in group for group in profile_json["profile"]["journey"]["groups"])
     assert "end_of_observation_at_risk" in profile_json["profile"]["journey"]
 
@@ -7108,6 +7200,7 @@ def test_cli_profile_and_full_run(tmp_path: Path) -> None:
     assert "Prevalence:" in report_text
     assert "average precision" in report_text
     assert "| split | rows | series | chains |" in report_text
+    assert "| split | TTD band | labelled rows | censored |" in report_text
     manifest_json = json.loads((run_out / "manifest.json").read_text())
     assert manifest_json["evaluation_on_test"] is False
     assert "test" not in manifest_json["model"]
