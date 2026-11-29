@@ -206,7 +206,6 @@ def _report(
             item["no_check"],
             item["not_listed"],
             item.get("fare_lost", 0),
-            item.get("never_priced", 0),
             item.get("unpriced_snapshot", 0),
             _p(item.get("eligible_share")),
             _p(item.get("labelled_share")),
@@ -328,13 +327,13 @@ def _report(
             item["split"],
             item["band"],
             item["labelled_rows"],
-            item["not_listed"],
+            item["censored"],
             item["censored_observed"],
             _p(item.get("censored_within_day_rate")),
             _p(item.get("labelled_within_day_rate")),
         ]
         for item in stats.profile.get("censored_band", [])
-        if item.get("not_listed") and (evaluation.evaluation_on_test or item["split"] != "test")
+        if item.get("censored") and (evaluation.evaluation_on_test or item["split"] != "test")
     ]
     a26_rows = [
         [
@@ -659,7 +658,6 @@ def _report(
             "no check",
             "not listed",
             "fare lost",
-            "never priced",
             "unpriced snapshot",
             "eligible share",
             "labelled share",
@@ -739,12 +737,12 @@ def _report(
             "v1 series",
             "v1 identities",
             "v1 linked chains",
-            "v2 journeys",
+            "v2 (id,class) sequences",
             "no v1 counterpart",
             "share",
             "overlap journeys",
             "matched",
-            "unmatched overlap",
+            "outside 15m",
             "split journeys",
             "parallel splits",
             "sequential splits",
@@ -769,12 +767,24 @@ def _report(
                 v2_identity["id_windows"],
                 v2_identity["mid_stream_windows"],
                 _p(v2_identity["mid_stream_share"]),
+                _fmt(v2_identity["observations_per_itinerary"], 2),
+                _p(v2_identity["single_observation_share"]),
+                v2_identity["id_transitions"],
+                _p(v2_identity["switch_rate"]),
                 v2_identity["id_switches"],
                 v2_identity["recurring_itineraries"],
                 v2_identity["multi_id_itineraries"],
                 v2_identity["three_plus_id_itineraries"],
+                v2_identity["journey_id_class_pairs"],
                 v2_identity["journey_id_class_multi_series"],
                 v2_identity["journey_id_multi_class"],
+                v2_identity["v2_chain_links"],
+                v2_identity["v2_links_crossing_id"],
+                v2_identity["v2_id_continuations"],
+                v2_identity["v2_id_continuations_linked"],
+                v2_identity["never_priced_journeys"],
+                _p(v2_identity["never_priced_share"]),
+                v2_identity["journey_id_null_rows"],
             ]
         ]
         if v2_identity
@@ -790,12 +800,24 @@ def _report(
             "id windows",
             "mid-stream windows",
             "mid-stream share",
+            "obs/itinerary",
+            "single-scrape share",
+            "id transitions",
+            "switch rate",
             "id switches",
             "recurring itineraries",
             "itineraries with 2+ ids",
             "itineraries with 3+ ids",
+            "id/class pairs",
             "id/class with 2+ series",
             "ids with both classes",
+            "chain links",
+            "links crossing id",
+            "id continuations",
+            "linked continuations",
+            "never-priced ids",
+            "never-priced share",
+            "v2 rows with null id",
         ],
         v2_identity_rows,
     )
@@ -803,10 +825,17 @@ def _report(
         "The v2-internal identity audit counts the v1-style itinerary key against the v2 "
         "`journey_id`. A window is one `(itinerary, journey_id)` pair; windows after the first "
         "start mid-stream. `id switches` counts ordered id changes within an itinerary, and "
-        "`recurring itineraries` counts an id that returns after another id. `id/class with 2+ "
-        "series` can reflect documented itinerary-key granularity (arrival/transfer or a bucket "
-        "edge), not only an identity error; `ids with both classes` is expected because the id is "
-        "class-independent.\n\n" + v2_identity_table
+        "`recurring itineraries` counts an id that returns after another id; `switch rate` divides "
+        "the switches by the transitions between consecutive scrapes, so it is the per-transition "
+        "hazard rather than an exposure share. `obs/itinerary` and `single-scrape share` show how "
+        "much of the share is exposure. The 2x2 compares "
+        "the v2-internal chain with id continuations across a series change; `links crossing id` "
+        "is the subset where the two series do not share a journey id. `id/class with 2+ series` "
+        "is measured as a **train-number inconsistency** on the same itinerary, not a time shift; "
+        "the denominator is all `(journey_id, service_class)` pairs. `ids with both classes` is "
+        "expected because the id is class-independent; `never-priced ids` is a source-level count "
+        "(a labelled row's priced snapshot is itself the prior priced observation). `v2 days` is "
+        "inclusive calendar days, not elapsed time.\n\n" + v2_identity_table
         if v2_identity
         else "No v2 rows are present in the source; the v2-internal identity audit is omitted."
     )
@@ -815,13 +844,11 @@ def _report(
         "`(journey_id, service_class)` because the v2 id does not distinguish service class. "
         "v1 and v2 never share a scrape, so this is a **handover diagnostic, not a link-precision "
         "check**; the sequential splits are possible missed links. The v2-internal `journey_id` "
-        "audit is reported below. `no v1 counterpart` counts sequences "
-        "whose departure has no earlier v1 series at all; the unmatched share uses only the "
-        "overlap. A v2 sequence that matches several chains is a split; a chain matched by several "
-        "v2 sequences is a merge. The v2 id hashes the full vehicle itinerary while the v1 series "
-        "key includes arrival and transfers, so part of the split/merge rate is itinerary "
-        "granularity; the parallel/sequential and same/different itinerary columns show how "
-        "much.\n\n" + chain_v2_table
+        "audit is reported below. `no v1 counterpart` is restricted to the v1/v2 departure "
+        "intersection; the outside-15m share uses only the overlap and is not link precision. A "
+        "v2 sequence that matches several chains is a split; a chain matched by several v2 "
+        "sequences is a merge. The v2 id is per-offer and does not distinguish class; split/merge "
+        "are within-scrape multiplicity and itinerary granularity, not identity precision.\n\n" + chain_v2_table
         if chain_v2
         else "No v2 rows are present in the source; the v2 handover audit is omitted."
     )
@@ -884,7 +911,7 @@ def _report(
             "split",
             "TTD band",
             "labelled rows",
-            "not listed",
+            "censored",
             "observed within-24 h",
             "censored within-day",
             "labelled within-day",
@@ -1210,7 +1237,9 @@ A row is **eligible** when its route-day scrape grid has a check between 20 h an
 snapshot, before departure. The label is the chain's fare at the check closest to `t + 24 h`; a
 missing chain at that scrape censors the row (`not_listed`) rather than becoming a negative.
 `no_check` rows are ineligible, so the reason columns are not a partition of `censored`.
-`unpriced_snapshot`, `fare_lost` and `never_priced` are v2-only states. The R24 columns are defined
+`unpriced_snapshot` and `fare_lost` are dormant in the v1 panel (priced-only); they become
+reachable with the v2 panel. A journey that was never priced has no snapshot row and is counted by
+the source-level identity audit. The R24 columns are defined
 only for 24 h-7 d and use the separate within-24 h maximum diagnostic.
 
 The 24-48 h end of the domain has lower eligibility because the next-day check must still be before

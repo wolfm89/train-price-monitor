@@ -435,9 +435,12 @@ cache directory, so it proves integrity, not authenticity.
 
 A cache-free 5 % development run (`pr6-dev`) peaked at 6.30 GiB; an earlier twin reached 6.35 GiB;
 the final cold run (`pr6-final-r3`) reached 6.24 GiB. The dataset build sets the peak. Earlier cold
-runs recorded 11.0-11.5 GiB under concurrent load, so measure the phase you care about. The review
-budget is 6.6 GiB. The 10 % run measured 7.93 GiB peak RSS and 39.1 GiB peak temp; raise the
-memory limit and improve the loader before trying 25 or 50 %.
+runs recorded 11.0-11.5 GiB under concurrent load, so measure the phase you care about. **6.6 GiB
+was the 5 % review ceiling**, not the 10 % target. The 10 % run measured 7.93 GiB peak RSS
+(6.35 GiB dataset, 7.93 GiB run); the 10 % profile measured 39.1 GiB peak temp. The 10 % gate is
+≤ 11 GiB. The 10 % build
+needs at least ~40 GiB free on the `artifacts/` volume; 25 % is untested and needs much more.
+Raise the memory limit and improve the loader before trying 25 or 50 %.
 
 Calibration offers sigmoid, temperature, isotonic and a **covariate** calibrator: a logistic model
 on logit(score), TTD-band dummies, band x logit interactions and log(1 + headroom), one model for
@@ -511,20 +514,22 @@ observation-weighted v1+v2 upper bound, not the snapshot population. The analog 
 rerun the study when the **v1 actual** 1-7 day analog availability reaches 80 % or after four weeks
 of lead-phase paired scrapes, and port the analog builder to v2 before expecting the paired
 scraper data to
-help. The study build needs `TRAIN_DUCKDB_MAX_TEMP_SIZE=64GB`; the 20 GB default is not enough. `--cache-dir` resumes backtest folds. `--dataset-cache-dir` reuses a
+help. The 10 % study is unmeasured and can exceed the 100 GB default; set `TRAIN_DUCKDB_MAX_TEMP_SIZE`
+and record `duckdb_temp_peak_bytes`. `--cache-dir` resumes backtest folds. `--dataset-cache-dir` reuses a
 matching dataset build (default `artifacts/.cache/datasets`); reuse is allowed only on a clean tree,
 verifies every split hash and records the reuse key. Pass `--no-dataset-cache` for an independent
 build, and note that two clean builds are only independent when the dataset cache is disabled or
-pointed at a fresh directory. Each distinct dataset-code/config/source build can add about 92 MB
-to the dataset cache; delete `artifacts/.cache/datasets` to reclaim it.
+pointed at a fresh directory. Each distinct dataset-code/config/source build can add about 204 MB
+at 10 % to the dataset cache; delete `artifacts/.cache/datasets` to reclaim it.
 The report shows eligibility, label coverage, known limitations and the git/silver/config
 provenance; artifacts stay in the ignored `analytics/artifacts/<run_id>/`.
 
 The label is the **next-day fare**: the journey chain's fare at the route-day check closest to
 `t + 24 h` inside 20-28 h, before departure. A row is eligible when that check scrape exists; the
-label is the chain fare at it. Censoring distinguishes `no_check`, `not_listed`, `fare_lost`,
-`never_priced` and `unpriced_snapshot`; a missing chain at the check is `not_listed`, not a
-negative, and `fare_lost` requires a v2 listed-without-fare check after a priced observation.
+label is the chain fare at it. Censoring distinguishes `no_check`, `not_listed`, `fare_lost`
+and `unpriced_snapshot`; a missing chain at the check is `not_listed`, not a negative, and
+`fare_lost` is a v2 listed-without-fare check after the priced snapshot. `never_priced` is a
+source-level audit state (an id with no priced observation); it is not a per-row censor.
 `label_observed` also requires a priced snapshot. Fares and current prices are compared as integer cents
 (`check_cents * 100 >= price_cents * (100 + headroom)`), so a fare exactly on the limit counts as
 reached and the SQL and numpy paths share one definition. `label_window_end` is the check time and
