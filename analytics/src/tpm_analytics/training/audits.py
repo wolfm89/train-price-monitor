@@ -10,7 +10,7 @@ from typing import Any
 import duckdb
 
 from tpm_analytics.training.chains import build_chain_map
-from tpm_analytics.training.identity import LINK_TOLERANCE_SECONDS, series_key_sql
+from tpm_analytics.training.identity import LINK_TOLERANCE_SECONDS, SAME_SCRAPE_ORDER, series_key_sql
 
 
 def duplicate_audit(connection: duckdb.DuckDBPyConnection) -> dict[str, Any]:
@@ -133,18 +133,30 @@ def scrape_gap_audit(connection: duckdb.DuckDBPyConnection) -> list[dict[str, An
 
 
 def _overlap_bounds(connection: duckdb.DuckDBPyConnection, source_sql: str) -> tuple[str, str] | None:
-    """Return the shared departure bounds of two splits."""
+    """Return the departure window where v1 and v2 can both have observations."""
     rows = connection.execute(
         f"""
-        SELECT min(departure_date), max(departure_date)
-        FROM {source_sql}
-        WHERE schema_version = 2
-          AND journey_id IS NOT NULL
-          AND fare_lowest_eur IS NOT NULL
-          AND observed_at < departure_planned
+        WITH v1 AS (
+            SELECT min(departure_date) AS first_day, max(departure_date) AS last_day
+            FROM {source_sql}
+            WHERE schema_version = 1
+              AND fare_lowest_eur IS NOT NULL
+              AND observed_at < departure_planned
+        ),
+        v2 AS (
+            SELECT min(departure_date) AS first_day, max(departure_date) AS last_day
+            FROM {source_sql}
+            WHERE schema_version = 2
+              AND journey_id IS NOT NULL
+              AND fare_lowest_eur IS NOT NULL
+              AND observed_at < departure_planned
+        )
+        SELECT greatest(v1.first_day, v2.first_day), least(v1.last_day, v2.last_day)
+        FROM v1, v2
+        WHERE v1.first_day IS NOT NULL AND v2.first_day IS NOT NULL
         """
     ).fetchall()
-    if not rows or rows[0][0] is None or rows[0][1] is None:
+    if not rows or rows[0][0] is None or rows[0][1] is None or rows[0][0] > rows[0][1]:
         return None
     return str(rows[0][0]), str(rows[0][1])
 
@@ -157,14 +169,12 @@ def v2_chain_audit(
 ) -> dict[str, Any] | None:
     """Compare v1 chains with v2 ``journey_id`` sequences on the true overlap cohort.
 
-    The v2 id is stable across planned-time shifts and does not distinguish service class, so the
-    comparison is per ``(journey_id, service_class)``. This is a **handover diagnostic**, not a
-    link-precision check: v1 and v2 never share a scrape, so it cannot show whether a link is
-    correct. The v2 id hashes the full vehicle itinerary, while the v1 series key includes arrival
-    and transfers, so some splits and merges are itinerary granularity rather than identity errors.
-    The breakdown separates parallel from sequential splits and same-itinerary from
-    different-itinerary merges; a v2-internal ``journey_id`` precision/recall audit is scheduled for
-    a later training stage once several weeks of v2 data exist.
+    The v2 id is **per-offer**: it re-issues when the offer changes and does not distinguish
+    service class, so the comparison is per ``(journey_id, service_class)``. This is a **handover
+    diagnostic**, not a link-precision check: v1 and v2 never share a scrape, so it cannot show
+    whether a link is correct. Split and merge rates are within-scrape multiplicity and itinerary
+    granularity, not identity precision. The v2-internal chain 2x2 is in
+    :func:`v2_identity_audit`.
     """
     bounds = _overlap_bounds(connection, source_sql)
     if bounds is None:
@@ -241,6 +251,7 @@ def v2_chain_audit(
               AND journey_id IS NOT NULL
               AND fare_lowest_eur IS NOT NULL
               AND observed_at < departure_planned
+              AND departure_date BETWEEN DATE '{start}' AND DATE '{end}'
         )
         WHERE rn = 1
         """
@@ -372,4 +383,316 @@ def v2_chain_audit(
         "same_itinerary_merges": same_itinerary_merges,
         "different_itinerary_merges": merged_series - same_itinerary_merges,
         "merge_rate": 0.0 if matched_series == 0 else merged_series / matched_series,
+    }
+
+
+def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) -> dict[str, Any] | None:
+    """Measure whether the v2 ``journey_id`` behaves as one stable journey.
+
+    The v2 id is per-offer, not a journey id: it can rotate inside one itinerary. The unit is the
+    v1-style itinerary key, not ``journey_id``. A window is one ``(itinerary, journey_id)`` pair;
+    windows after the first start mid-stream. The v2-internal chain 2x2 compares the chain matcher
+    with id continuations across a series change.
+    """
+    row = connection.execute(
+        f"""
+        WITH v2 AS (
+            SELECT
+                observed_at,
+                departure_date,
+                service_class,
+                journey_id,
+                train_number,
+                departure_planned,
+                arrival_planned,
+                transfers_actual,
+                fare_lowest_eur AS price_eur,
+                load_factor_ordinal,
+                {series_key_sql()} AS series_key
+            FROM {source_sql}
+            WHERE schema_version = 2
+              AND journey_id IS NOT NULL
+        ),
+        v2c AS (
+            SELECT * EXCLUDE (rn)
+            FROM (
+                SELECT
+                    *,
+                    row_number() OVER (
+                        PARTITION BY series_key, observed_at
+                        ORDER BY {SAME_SCRAPE_ORDER}, journey_id
+                    ) AS rn
+                FROM v2
+            )
+            WHERE rn = 1
+        ),
+        bounds AS (
+            SELECT
+                count(*) AS rows,
+                count(DISTINCT journey_id) AS journeys,
+                count(DISTINCT series_key) AS itineraries,
+                min(observed_at) AS first_observed_at,
+                max(observed_at) AS last_observed_at,
+                min(departure_date) AS first_departure,
+                max(departure_date) AS last_departure
+            FROM v2
+        ),
+        id_windows AS (
+            SELECT series_key, journey_id, count(*) AS observations
+            FROM v2c
+            GROUP BY 1, 2
+        ),
+        itineraries AS (
+            SELECT
+                series_key,
+                count(*) AS ids,
+                sum(observations) AS observations
+            FROM id_windows
+            GROUP BY 1
+        ),
+        id_classes AS (
+            SELECT journey_id, count(DISTINCT service_class) AS classes
+            FROM v2c
+            GROUP BY 1
+        ),
+        id_classes_series AS (
+            SELECT journey_id, service_class, count(DISTINCT series_key) AS itineraries
+            FROM v2c
+            GROUP BY 1, 2
+        ),
+        sequences AS (
+            SELECT
+                series_key,
+                observed_at,
+                journey_id,
+                lag(journey_id) OVER (PARTITION BY series_key ORDER BY observed_at) AS previous_id
+            FROM v2c
+        ),
+        switches AS (
+            SELECT
+                series_key,
+                count(DISTINCT journey_id) AS ids,
+                count(*) FILTER (
+                    WHERE previous_id IS NOT NULL AND journey_id <> previous_id
+                ) AS id_switches
+            FROM sequences
+            GROUP BY 1
+        )
+        SELECT
+            bounds.rows,
+            bounds.journeys,
+            bounds.itineraries,
+            (SELECT sum(ids) FROM itineraries),
+            (SELECT sum(ids - 1) FROM itineraries),
+            (SELECT sum(id_switches) FROM switches),
+            (SELECT count(*) FROM switches WHERE id_switches > ids - 1),
+            (SELECT count(*) FROM itineraries WHERE ids >= 2),
+            (SELECT count(*) FROM itineraries WHERE ids >= 3),
+            (SELECT count(*) FROM id_classes_series WHERE itineraries > 1),
+            (SELECT count(*) FROM id_classes WHERE classes > 1),
+            (SELECT count(*) FROM id_classes_series),
+            (SELECT sum(observations) FROM itineraries),
+            (SELECT count(*) FROM itineraries WHERE observations = 1),
+            (SELECT sum(observations - 1) FROM itineraries),
+            date_diff('day', bounds.first_observed_at, bounds.last_observed_at) + 1,
+            bounds.first_departure,
+            bounds.last_departure
+        FROM bounds
+        """
+    ).fetchone()
+    if row is None or int(row[0]) == 0:
+        return None
+    (
+        rows,
+        journeys,
+        itineraries,
+        id_windows,
+        mid_stream,
+        id_switches,
+        recurring,
+        multi_id,
+        three_plus,
+        id_multi_series,
+        id_multi_class,
+        id_class_pairs,
+        canonical_rows,
+        single_observation,
+        transitions,
+        days,
+        first_dep,
+        last_dep,
+    ) = row
+    null_ids_row = connection.execute(
+        f"""
+        SELECT count(*) FROM {source_sql}
+        WHERE schema_version = 2 AND journey_id IS NULL
+        """
+    ).fetchone()
+    null_ids = 0 if null_ids_row is None else int(null_ids_row[0])
+    never_row = connection.execute(
+        f"""
+        WITH journey_prices AS (
+            SELECT journey_id, max(CASE WHEN fare_lowest_eur IS NOT NULL THEN 1 ELSE 0 END) AS priced
+            FROM {source_sql}
+            WHERE schema_version = 2 AND journey_id IS NOT NULL
+            GROUP BY 1
+        )
+        SELECT count(*) FILTER (WHERE priced = 0), count(*) FROM journey_prices
+        """
+    ).fetchone()
+    never_priced, priced_journey_total = (0, 0) if never_row is None else (int(never_row[0]), int(never_row[1]))
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE v2self_base AS
+        SELECT
+            observed_at,
+            route_id,
+            departure_date,
+            service_class,
+            train_number,
+            departure_planned,
+            arrival_planned,
+            transfers_actual,
+            fare_lowest_eur AS price_eur,
+            load_factor_ordinal,
+            journey_id,
+            {series_key_sql()} AS series_key
+        FROM {source_sql}
+        WHERE schema_version = 2
+          AND journey_id IS NOT NULL
+          AND observed_at < departure_planned
+        """
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE v2self_grid AS
+        SELECT DISTINCT route_id, departure_date, observed_at
+        FROM v2self_base
+        """
+    )
+    chain_stats = build_chain_map(
+        connection,
+        base_view="v2self_base",
+        grid_view="v2self_grid",
+        prefix="v2self",
+        map_table="v2self_map",
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE v2self_rekey_base AS
+        SELECT DISTINCT series_key, base_series_key
+        FROM v2self_obs_rekeyed
+        """
+    )
+    # Links use rekeyed names (``X`` or ``X#rN``); the ids are on the canonical rows.
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE v2self_series_ids AS
+        SELECT
+            r.series_key,
+            arg_min(c.journey_id, r.observed_at) AS first_id,
+            arg_max(c.journey_id, r.observed_at) AS last_id
+        FROM v2self_obs_rekeyed r
+        JOIN v2self_canonical c
+          ON c.series_key = r.base_series_key
+         AND c.observed_at = r.observed_at
+        GROUP BY 1
+        """
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE v2self_link_ids AS
+        SELECT
+            l.predecessor,
+            l.successor,
+            pb.base_series_key AS predecessor_base,
+            sb.base_series_key AS successor_base,
+            p.last_id AS predecessor_last_id,
+            s.first_id AS successor_first_id,
+            p.last_id = s.first_id AS same_id
+        FROM v2self_links l
+        LEFT JOIN v2self_rekey_base pb ON pb.series_key = l.predecessor
+        LEFT JOIN v2self_rekey_base sb ON sb.series_key = l.successor
+        LEFT JOIN v2self_series_ids p ON p.series_key = l.predecessor
+        LEFT JOIN v2self_series_ids s ON s.series_key = l.successor
+        """
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE v2self_id_seq AS
+        SELECT
+            journey_id,
+            service_class,
+            series_key,
+            observed_at,
+            lead(series_key) OVER (
+                PARTITION BY journey_id, service_class ORDER BY observed_at, series_key
+            ) AS next_series
+        FROM v2self_canonical
+        """
+    )
+    chain_row = connection.execute(
+        """
+        SELECT
+            (SELECT count(*) FROM v2self_series),
+            (SELECT count(*) FROM v2self_links),
+            (
+                SELECT count(*) FROM v2self_link_ids
+                WHERE predecessor_last_id IS NOT NULL AND successor_first_id IS NOT NULL
+            ),
+            (
+                SELECT count(*) FROM v2self_link_ids
+                WHERE predecessor_last_id IS NOT NULL
+                  AND successor_first_id IS NOT NULL
+                  AND NOT same_id
+            ),
+            (
+                SELECT count(*) FROM v2self_id_seq
+                WHERE next_series IS NOT NULL AND next_series <> series_key
+            ),
+            (
+                SELECT count(*) FROM v2self_id_seq s
+                JOIN v2self_link_ids l
+                  ON l.predecessor_base = s.series_key
+                 AND l.successor_base = s.next_series
+                WHERE s.next_series IS NOT NULL
+                  AND s.next_series <> s.series_key
+            )
+        """
+    ).fetchone()
+    if chain_row is None:
+        raise RuntimeError("v2 self-chain audit returned no row")
+    v2_series, links, links_with_ids, links_crossing_id, id_continuations, id_continuations_linked = chain_row
+    return {
+        "rows": int(rows),
+        "journeys": int(journeys),
+        "itineraries": int(itineraries),
+        "id_windows": int(id_windows),
+        "mid_stream_windows": int(mid_stream),
+        "mid_stream_share": 0.0 if id_windows == 0 else mid_stream / id_windows,
+        "id_switches": int(id_switches),
+        "recurring_itineraries": int(recurring),
+        "multi_id_itineraries": int(multi_id),
+        "three_plus_id_itineraries": int(three_plus),
+        "journey_id_class_multi_series": int(id_multi_series),
+        "journey_id_multi_class": int(id_multi_class),
+        "journey_id_class_pairs": int(id_class_pairs),
+        "v2_canonical_rows": int(canonical_rows),
+        "observations_per_itinerary": 0.0 if int(itineraries) == 0 else int(canonical_rows) / int(itineraries),
+        "single_observation_itineraries": int(single_observation),
+        "single_observation_share": 0.0 if int(itineraries) == 0 else int(single_observation) / int(itineraries),
+        "id_transitions": int(transitions),
+        "switch_rate": 0.0 if int(transitions) == 0 else int(id_switches) / int(transitions),
+        "v2_days": int(days),
+        "departure_window": [str(first_dep), str(last_dep)],
+        "v2_series": int(v2_series),
+        "v2_at_risk_series": chain_stats.at_risk_series,
+        "v2_chain_links": int(links),
+        "v2_links_with_ids": int(links_with_ids),
+        "v2_links_crossing_id": int(links_crossing_id),
+        "v2_id_continuations": int(id_continuations),
+        "v2_id_continuations_linked": int(id_continuations_linked),
+        "journey_id_null_rows": null_ids,
+        "never_priced_journeys": never_priced,
+        "never_priced_share": 0.0 if priced_journey_total == 0 else never_priced / priced_journey_total,
     }

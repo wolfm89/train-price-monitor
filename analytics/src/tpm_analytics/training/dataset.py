@@ -15,6 +15,7 @@ import platform
 import resource
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -25,8 +26,14 @@ import duckdb
 
 from tpm_analytics import calendar
 from tpm_analytics.silver._duck import read_parquet, sql_string
+from tpm_analytics.silver.constants import OBSERVATION_ERA_CUTOFF
 from tpm_analytics.training.analog import create_analog_features
-from tpm_analytics.training.audits import duplicate_audit, scrape_gap_audit, v2_chain_audit
+from tpm_analytics.training.audits import (
+    duplicate_audit,
+    scrape_gap_audit,
+    v2_chain_audit,
+    v2_identity_audit,
+)
 from tpm_analytics.training.bands import JOURNEY_BANDS, ttd_band_case
 from tpm_analytics.training.chains import ChainStats, build_chain_map
 from tpm_analytics.training.config import TrainingConfig
@@ -37,7 +44,14 @@ from tpm_analytics.training.identity import (
     berlin_week_sql,
     series_key_sql,
 )
-from tpm_analytics.training.labels import breach_sql, price_cents_sql
+from tpm_analytics.training.labels import (
+    breach_sql,
+    censor_reason_sql,
+    fare_lost_sql,
+    label_observed_sql,
+    nullable_breach_sql,
+    price_cents_sql,
+)
 from tpm_analytics.training.sources import SourceSpec
 
 
@@ -47,12 +61,57 @@ class DatasetError(RuntimeError):
 
 _LOGGER = logging.getLogger(__name__)
 
+# The 10 % route-day sample intentionally lands just over the old round 5M target.
+PANEL_TARGET_ROWS = 5_200_000
+PANEL_MIN_ROWS = 2_000_000
+
 
 def _phase(name: str, started: float) -> float:
     """Log a timed build phase and return a new start time."""
     finished = time.perf_counter()
     _LOGGER.info("%s: %.1f s", name, finished - started)
     return finished
+
+
+class TempPeakSampler:
+    """Sample DuckDB's spill directory and keep the largest on-disk size."""
+
+    def __init__(self, directory: Path, interval_seconds: float = 1.0) -> None:
+        """Initialise the sampler for one DuckDB temp directory."""
+        self.directory = directory
+        self.interval_seconds = interval_seconds
+        self.peak_bytes = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background sampler."""
+        self._thread = threading.Thread(target=self._run, name="duckdb-temp-peak", daemon=True)
+        self._thread.start()
+
+    def _sample(self) -> None:
+        """Update the peak with the current directory size."""
+        total = 0
+        for path in self.directory.rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+        self.peak_bytes = max(self.peak_bytes, total)
+
+    def _run(self) -> None:
+        """Sample until stopped."""
+        while not self._stop.wait(self.interval_seconds):
+            self._sample()
+
+    def stop(self) -> int:
+        """Stop sampling and return the peak in bytes."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._sample()
+        return self.peak_bytes
 
 
 @dataclass(frozen=True)
@@ -81,6 +140,7 @@ class DatasetStats:
     route_days: int
     splits: tuple[SplitStats, ...]
     duration_seconds: float
+    temp_peak_bytes: int = 0
     warnings: tuple[str, ...] = ()
     profile: dict[str, Any] = field(default_factory=dict)
 
@@ -198,7 +258,7 @@ def _package_versions() -> dict[str, str | None]:
 def _duckdb_settings(connection: duckdb.DuckDBPyConnection) -> dict[str, str | None]:
     """Record the effective DuckDB limits so an out-of-memory build is diagnosable."""
     settings: dict[str, str | None] = {}
-    for name in ("memory_limit", "max_temp_directory_size", "threads"):
+    for name in ("memory_limit", "max_temp_directory_size", "temp_directory", "threads"):
         try:
             row = connection.execute(f"SELECT current_setting('{name}')").fetchone()
         except duckdb.Error:
@@ -206,6 +266,17 @@ def _duckdb_settings(connection: duckdb.DuckDBPyConnection) -> dict[str, str | N
         else:
             settings[name] = None if row is None else str(row[0])
     return settings
+
+
+def _duckdb_temp_directory(connection: duckdb.DuckDBPyConnection) -> Path | None:
+    """Return DuckDB's spill directory, or ``None`` when it is not configured."""
+    try:
+        row = connection.execute("SELECT current_setting('temp_directory')").fetchone()
+    except duckdb.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    return Path(str(row[0])).resolve()
 
 
 def _source_inventory(connection: duckdb.DuckDBPyConnection, source: SourceSpec) -> list[dict[str, Any]]:
@@ -286,6 +357,10 @@ def _create_views(
     protocol = config.protocol
     label = config.label
     resample = config.resample
+    if forward and protocol.forward_end.isoformat() >= OBSERVATION_ERA_CUTOFF[:10]:
+        raise DatasetError(
+            "forward window must end before the v2 cutover; a post-cutover forward window cannot be a v1 forward cohort"
+        )
     grid = label.headroom_pct
     bucket_expr = _hash_bucket("concat_ws('|', series_key, CAST(observed_at AS VARCHAR))", len(grid))
     headroom_expr = _headroom_case("bucket", grid)
@@ -336,30 +411,40 @@ def _create_views(
           AND observed_at < departure_planned
         """
     )
-    v2_rows = (
-        0
+    era_window = (
+        f"departure_date BETWEEN DATE '{protocol.forward_start.isoformat()}' "
+        f"AND DATE '{protocol.forward_end.isoformat()}'"
         if forward
-        else _scalar(
-            connection,
-            f"""
-        SELECT count(*) FROM {source_sql}
-        WHERE fare_lowest_eur IS NOT NULL
-          AND observed_at < departure_planned
-          AND (
-            departure_date <= DATE '{splits.train_end.isoformat()}'
-            OR departure_date BETWEEN DATE '{splits.validation_select_start.isoformat()}'
-                AND DATE '{splits.validation_select_end.isoformat()}'
-            OR departure_date BETWEEN DATE '{splits.validation_calibrate_start.isoformat()}'
-                AND DATE '{splits.validation_calibrate_end.isoformat()}'
-            OR departure_date BETWEEN DATE '{splits.test_start.isoformat()}'
-                AND DATE '{splits.test_end.isoformat()}'
-          )
-          AND (schema_version != 1 OR journey_id IS NOT NULL)
-        """,
+        else (
+            f"departure_date <= DATE '{splits.train_end.isoformat()}' "
+            f"OR departure_date BETWEEN DATE '{splits.validation_select_start.isoformat()}' "
+            f"    AND DATE '{splits.validation_select_end.isoformat()}' "
+            f"OR departure_date BETWEEN DATE '{splits.validation_calibrate_start.isoformat()}' "
+            f"    AND DATE '{splits.validation_calibrate_end.isoformat()}' "
+            f"OR departure_date BETWEEN DATE '{splits.test_start.isoformat()}' "
+            f"    AND DATE '{splits.test_end.isoformat()}'"
         )
     )
-    if v2_rows:
-        raise DatasetError(f"{v2_rows} v2 rows fall inside the baseline splits; this baseline is v1-only")
+    era_violation = (
+        f"coalesce(schema_version, 1) = 1 AND observed_at >= TIMESTAMP '{OBSERVATION_ERA_CUTOFF}'"
+        if forward
+        else (
+            f"observed_at >= TIMESTAMP '{OBSERVATION_ERA_CUTOFF}' "
+            f"OR coalesce(schema_version, 1) <> 1 "
+            f"OR journey_id IS NOT NULL"
+        )
+    )
+    era_rows = _scalar(
+        connection,
+        f"""
+        SELECT count(*) FROM {source_sql}
+        WHERE observed_at < departure_planned
+          AND ({era_window})
+          AND ({era_violation})
+        """,
+    )
+    if era_rows:
+        raise DatasetError(f"{era_rows} era-invalid rows fall inside the {'forward' if forward else 'baseline'} window")
     threshold = max(1, round(config.sample.sample_rate * 10000))
     if forward:
         forward_threshold = max(1, round(protocol.forward_sample_rate * 10000))
@@ -486,7 +571,7 @@ def _create_views(
                 d.series_key,
                 row_number() OVER (
                     PARTITION BY c.chain_id, d.observed_at
-                    ORDER BY c.series_first_obs DESC, d.price_eur DESC,
+                    ORDER BY d.price_eur IS NULL ASC, c.series_first_obs DESC, d.price_eur DESC,
                              d.load_factor_ordinal DESC NULLS LAST, d.series_key
                 ) AS chain_rank
             FROM dedup d
@@ -500,6 +585,22 @@ def _create_views(
         CREATE OR REPLACE TEMP VIEW history AS
         SELECT chain_id, observed_at, price_eur, load_factor_ordinal
         FROM chain_dedup
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP VIEW unpriced_checks AS
+        SELECT DISTINCT
+            journey_id,
+            service_class,
+            {series_key_sql()} AS series_key,
+            observed_at
+        FROM {source_sql}
+        WHERE schema_version = 2
+          AND journey_id IS NOT NULL
+          AND fare_lowest_eur IS NULL
+          AND departure_date <= DATE '{splits.test_end.isoformat()}'
+          AND observed_at < departure_planned
         """
     )
     phase_started = _phase("dedup and history", phase_started)
@@ -801,6 +902,18 @@ def _create_views(
                 c26.check_at AS check_at_2226,
                 c26.check_lag_h AS check_lag_2226_h,
                 d.price_eur AS check_price_eur,
+                (
+                    d.chain_id IS NOT NULL
+                    OR EXISTS (
+                        SELECT 1 FROM unpriced_checks l
+                        WHERE l.observed_at = c.check_at
+                          AND l.service_class = n.service_class
+                          AND (
+                            l.series_key = n.series_key
+                            OR (n.journey_id IS NOT NULL AND l.journey_id = n.journey_id)
+                          )
+                    )
+                ) AS check_listed,
                 d24.price_eur AS check_price_2024_eur,
                 d26.price_eur AS check_price_2226_eur,
                 cv.cov_tail_h,
@@ -849,37 +962,26 @@ def _create_views(
             f"""
             CREATE OR REPLACE TEMP VIEW split_rows AS
             SELECT
-                * EXCLUDE (bucket),
+                * EXCLUDE (bucket, check_listed),
                 {headroom_expr} AS headroom_pct,
                 price_eur * (1 + ({headroom_expr}) / 100.0) AS limit_eur,
                 price_cents,
                 check_price_cents,
-                CASE
-                    WHEN check_price_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_next_day,
+                {nullable_breach_sql("check_price_cents", "price_cents", headroom_expr)} AS breached_next_day,
                 (check_at IS NOT NULL) AS eligible,
+                {censor_reason_sql()} AS censor_reason,
+                {fare_lost_sql()} AS fare_lost,
+                {label_observed_sql()} AS label_observed,
+                {nullable_breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)}
+                    AS breached_within_24h,
+                {nullable_breach_sql("check_price_2024_cents", "price_cents", headroom_expr)}
+                    AS breached_at_check_2024,
+                {nullable_breach_sql("check_price_2226_cents", "price_cents", headroom_expr)}
+                    AS breached_at_check_2226,
                 CASE
-                    WHEN check_at IS NULL THEN 'no_check'
-                    WHEN check_price_cents IS NULL THEN 'not_listed'
-                    ELSE NULL
-                END AS censor_reason,
-                CAST(FALSE AS BOOLEAN) AS fare_lost,
-                (check_at IS NOT NULL AND check_price_cents IS NOT NULL) AS label_observed,
-                CASE
-                    WHEN future_max_fare_24h_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_within_24h,
-                CASE
-                    WHEN check_price_2024_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_2024_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_at_check_2024,
-                CASE
-                    WHEN check_price_2226_cents IS NULL THEN NULL
-                    ELSE CAST({breach_sql("check_price_2226_cents", "price_cents", headroom_expr)} AS INTEGER)
-                END AS breached_at_check_2226,
-                CASE
-                    WHEN future_max_fare_24h_cents IS NULL OR check_price_2024_cents IS NULL THEN NULL
+                    WHEN price_cents IS NULL
+                      OR future_max_fare_24h_cents IS NULL
+                      OR check_price_2024_cents IS NULL THEN NULL
                     WHEN {breach_sql("future_max_fare_24h_cents", "price_cents", headroom_expr)}
                      AND NOT {breach_sql("check_price_2024_cents", "price_cents", headroom_expr)}
                     THEN 1 ELSE 0
@@ -1170,7 +1272,8 @@ def _profile(
             count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (WHERE censor_reason = 'no_check') AS no_check,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE fare_lost) AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'fare_lost') AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'unpriced_snapshot') AS unpriced_snapshot,
             avg(CASE WHEN eligible THEN 1 ELSE 0 END) AS eligible_share,
             avg(CASE WHEN label_observed THEN 1 ELSE 0 END) AS labelled_share,
             avg(CASE WHEN label_observed THEN breached_next_day END) AS prevalence,
@@ -1208,7 +1311,8 @@ def _profile(
             count(*) FILTER (WHERE label_observed) AS labelled,
             count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
-            count(*) FILTER (WHERE fare_lost) AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'fare_lost') AS fare_lost,
+            count(*) FILTER (WHERE censor_reason = 'unpriced_snapshot') AS unpriced_snapshot,
             avg(breached_next_day) FILTER (WHERE label_observed) AS prevalence,
             median(check_lag_h) FILTER (WHERE eligible) AS median_check_lag_h,
             quantile_cont(check_lag_h, 0.1) FILTER (WHERE eligible) AS p10_check_lag_h,
@@ -1361,11 +1465,12 @@ def _profile(
             ttd_band AS band,
             count(*) FILTER (WHERE label_observed) AS labelled_rows,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
+            count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (
-                WHERE censor_reason = 'not_listed' AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_observed,
             avg(breached_within_24h) FILTER (
-                WHERE censor_reason = 'not_listed' AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_within_day_rate,
             avg(breached_within_24h) FILTER (
                 WHERE label_observed AND breached_within_24h IS NOT NULL
@@ -1385,11 +1490,12 @@ def _profile(
             observation_week AS week,
             count(*) FILTER (WHERE label_observed) AS labelled_rows,
             count(*) FILTER (WHERE censor_reason = 'not_listed') AS not_listed,
+            count(*) FILTER (WHERE eligible AND NOT label_observed) AS censored,
             count(*) FILTER (
-                WHERE censor_reason = 'not_listed' AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_observed,
             avg(breached_within_24h) FILTER (
-                WHERE censor_reason = 'not_listed' AND breached_within_24h IS NOT NULL
+                WHERE eligible AND NOT label_observed AND breached_within_24h IS NOT NULL
             ) AS censored_within_day_rate,
             avg(breached_within_24h) FILTER (
                 WHERE label_observed AND breached_within_24h IS NOT NULL
@@ -1625,6 +1731,7 @@ def _profile(
     return {
         "chain": chain_stats.to_dict(),
         "chain_v2": v2_chain_audit(connection, source_sql, strict=chain_stats.strict),
+        "v2_identity": v2_identity_audit(connection, source_sql),
         "duplicates": duplicate_audit(connection),
         "scrape_gap": scrape_gap_audit(connection),
         "headroom": [
@@ -1788,344 +1895,362 @@ def build_dataset(
     # Provenance is the checkout state when the build starts, not when it happens to finish.
     git_sha, git_dirty, git_untracked = _git_state()
     started = time.perf_counter()
-    out_dir = out_dir.resolve()
-    dataset_dir = out_dir / "dataset"
-    calendar_set = "full" if study else config.calendar.feature_set
-    analog_offsets = config.features.analog_departure_offsets_days if config.features.analog_departures_enabled else ()
-    spec = (
-        feature_spec("full", analog_offsets=analog_offsets)
-        if study
-        else feature_spec(calendar_set, analog_offsets=analog_offsets)
-    )
-    active_spec = feature_spec("none") if study else spec
-    candidate_features = tuple(feature for feature in spec.features if feature.name not in active_spec.names)
-    _validate_source_schema(connection, source)
-    source_sql = read_parquet(source.glob, union_by_name=False)
-    source_rows = _source_count(connection, source_sql)
-    if source_rows == 0:
-        raise DatasetError(f"source {source.label} contains no rows")
+    temp_directory = _duckdb_temp_directory(connection)
+    temp_sampler = TempPeakSampler(temp_directory) if temp_directory is not None else None
+    if temp_sampler is not None:
+        temp_sampler.start()
+    try:
+        out_dir = out_dir.resolve()
+        dataset_dir = out_dir / "dataset"
+        calendar_set = "full" if study else config.calendar.feature_set
+        analog_offsets = (
+            config.features.analog_departure_offsets_days if config.features.analog_departures_enabled else ()
+        )
+        spec = (
+            feature_spec("full", analog_offsets=analog_offsets)
+            if study
+            else feature_spec(calendar_set, analog_offsets=analog_offsets)
+        )
+        active_spec = feature_spec("none") if study else spec
+        candidate_features = tuple(feature for feature in spec.features if feature.name not in active_spec.names)
+        _validate_source_schema(connection, source)
+        source_sql = read_parquet(source.glob, union_by_name=False)
+        source_rows = _source_count(connection, source_sql)
+        if source_rows == 0:
+            raise DatasetError(f"source {source.label} contains no rows")
 
-    build_started = time.perf_counter()
-    chain_stats = _create_views(
-        connection,
-        source_sql,
-        config,
-        calendar_set,
-        analog_offsets=analog_offsets,
-        strict_chains=strict_chains,
-        forward=forward,
-    )
-    build_started = _phase("dataset views", build_started)
+        build_started = time.perf_counter()
+        chain_stats = _create_views(
+            connection,
+            source_sql,
+            config,
+            calendar_set,
+            analog_offsets=analog_offsets,
+            strict_chains=strict_chains,
+            forward=forward,
+        )
+        build_started = _phase("dataset views", build_started)
 
-    columns = (
-        _forward_columns(calendar_set, analog_offsets) if forward else _final_columns(calendar_set, analog_offsets)
-    )
-    missing = set(columns) - {row[0] for row in connection.execute("DESCRIBE SELECT * FROM sampled").fetchall()}
-    if missing:
-        raise DatasetError(f"sampled panel is missing columns: {sorted(missing)}")
-    selected = ", ".join(columns)
-    if forward:
-        rows = _scalar(connection, "SELECT count(*) FROM sampled")
-        if rows == 0:
-            raise DatasetError("forward panel is empty; check the departure window and source")
-        series = _scalar(connection, "SELECT count(DISTINCT series_key) FROM sampled")
+        columns = (
+            _forward_columns(calendar_set, analog_offsets) if forward else _final_columns(calendar_set, analog_offsets)
+        )
+        missing = set(columns) - {row[0] for row in connection.execute("DESCRIBE SELECT * FROM sampled").fetchall()}
+        if missing:
+            raise DatasetError(f"sampled panel is missing columns: {sorted(missing)}")
+        selected = ", ".join(columns)
+        if forward:
+            rows = _scalar(connection, "SELECT count(*) FROM sampled")
+            if rows == 0:
+                raise DatasetError("forward panel is empty; check the departure window and source")
+            series = _scalar(connection, "SELECT count(DISTINCT series_key) FROM sampled")
+            route_days = _scalar(
+                connection,
+                "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM sampled",
+            )
+            bounds = connection.execute("SELECT min(departure_date), max(departure_date) FROM sampled").fetchone()
+            coverage = _dict_rows(
+                connection,
+                """
+                SELECT ttd_band AS band, count(*) AS rows, sum(CASE WHEN eligible THEN 1 ELSE 0 END) AS eligible
+                FROM sampled
+                GROUP BY ttd_band
+                ORDER BY ttd_band
+                """,
+            )
+            route_days_total = _scalar(
+                connection,
+                "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM base_all",
+            )
+            sampled_route_days = _scalar(
+                connection,
+                "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM base_sampled",
+            )
+            domain_route_days = _scalar(
+                connection,
+                f"""
+                SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR))
+                FROM base_all
+                WHERE hours_to_departure BETWEEN {config.protocol.forward_min_hours_to_departure}
+                    AND {config.protocol.forward_max_hours_to_departure}
+                """,
+            )
+            departure_dates = _scalar(connection, "SELECT count(DISTINCT departure_date) FROM sampled")
+            missing_dates = [
+                str(row[0])
+                for row in connection.execute(
+                    f"""
+                    SELECT CAST(day AS DATE)
+                    FROM generate_series(
+                        DATE '{config.protocol.forward_start.isoformat()}',
+                        DATE '{config.protocol.forward_end.isoformat()}',
+                        INTERVAL 1 DAY
+                    ) AS calendar(day)
+                    EXCEPT
+                    SELECT departure_date FROM sampled
+                    ORDER BY 1
+                    """
+                ).fetchall()
+            ]
+            null_counts = connection.execute(
+                "SELECT "
+                + ", ".join(f'sum(CASE WHEN "{name}" IS NULL THEN 1 ELSE 0 END)' for name in spec.names)
+                + " FROM sampled"
+            ).fetchone()
+            if null_counts is None:
+                raise DatasetError("forward feature missingness query returned no row")
+            feature_missingness = {
+                name: round(float(count or 0) / rows, 6) for name, count in zip(spec.names, null_counts, strict=True)
+            }
+            out_dir.mkdir(parents=True, exist_ok=True)
+            forward_path = out_dir / "forward.parquet"
+            connection.execute(
+                f"COPY (SELECT {selected} FROM sampled "
+                f"ORDER BY series_key, snapshot_at, bin_regime, bin_index) "
+                f"TO '{sql_string(forward_path.as_posix())}' (FORMAT parquet, COMPRESSION zstd)"
+            )
+            roles_payload = {
+                "version": 2,
+                "features": list(spec.names),
+                "candidate_feature": [],
+                "labels": [],
+                "audit": [name for name in AUDIT_COLUMNS if name not in set(spec.names)],
+                "grid": ["eligible", "check_at", "check_lag_h"],
+            }
+            roles_bytes = (json.dumps(roles_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            roles_path = out_dir / "forward_column_roles.json"
+            roles_path.write_bytes(roles_bytes)
+            source_inventory = _source_inventory(connection, source)
+            git_sha_end, git_dirty_end, git_untracked_end = _git_state()
+            temp_peak_bytes = temp_sampler.stop() if temp_sampler is not None else 0
+            forward_manifest = {
+                "forward": True,
+                "run_id": run_id,
+                "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "source": source.label,
+                "source_rows": source_rows,
+                "source_inventory": source_inventory,
+                "git_sha": git_sha,
+                "git_dirty": git_dirty,
+                "git_untracked": list(git_untracked),
+                "config_sha256": config.hash(),
+                "feature_spec_sha256": hashlib.sha256(json.dumps(list(spec.names)).encode()).hexdigest(),
+                "column_roles": roles_path.name,
+                "column_roles_sha256": hashlib.sha256(roles_bytes).hexdigest(),
+                "columns": list(columns),
+                "departure_start": config.protocol.forward_start.isoformat(),
+                "departure_end": config.protocol.forward_end.isoformat(),
+                "min_hours_to_departure": config.protocol.forward_min_hours_to_departure,
+                "max_hours_to_departure": config.protocol.forward_max_hours_to_departure,
+                "forward_sample_rate": config.protocol.forward_sample_rate,
+                "rows": rows,
+                "series": series,
+                "route_days": route_days,
+                "route_days_total": route_days_total,
+                "sampled_route_days": sampled_route_days,
+                "route_days_with_domain_rows": domain_route_days,
+                "departure_dates": departure_dates,
+                "missing_departure_dates": missing_dates,
+                "missing_departure_reason": ("13-18 October scraper outage" if missing_dates else None),
+                "feature_missingness": feature_missingness,
+                "departure_bounds": None if bounds is None else [str(bounds[0]), str(bounds[1])],
+                "coverage": coverage,
+                "chains": chain_stats.to_dict(),
+                "git_sha_end": git_sha_end,
+                "git_dirty_end": git_dirty_end,
+                "git_untracked_end": list(git_untracked_end),
+                "runtime_seconds": round(time.perf_counter() - started, 3),
+                "peak_rss_kb": _peak_rss_kb(),
+                "duckdb_temp_peak_bytes": temp_peak_bytes,
+                "duckdb_temp_sampled": temp_sampler is not None,
+                "threads": threads,
+                "cli_argv": list(cli_argv or ()),
+                "duckdb_settings": _duckdb_settings(connection),
+                "artifact_sha256": hashlib.sha256(forward_path.read_bytes()).hexdigest(),
+            }
+            (out_dir / "forward_manifest.json").write_text(
+                json.dumps(forward_manifest, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+            )
+            return DatasetStats(
+                run_id=run_id,
+                rows=rows,
+                labelled_rows=0,
+                series=series,
+                route_days=route_days,
+                splits=(),
+                duration_seconds=round(time.perf_counter() - started, 3),
+                temp_peak_bytes=temp_peak_bytes,
+                profile={"forward": forward_manifest},
+            )
+        split_names = ("train", "validation_select", "validation_calibrate", "test")
+        splits = _split_stats(connection)
+        profile = _profile(connection, chain_stats, source_sql, config)
+        build_started = _phase("profile audits", build_started)
+        if {item.split for item in splits} != set(split_names):
+            raise DatasetError(f"missing split(s): {sorted({item.split for item in splits})}")
+
+        total_rows = sum(item.rows for item in splits)
+        labelled_rows = sum(item.labelled for item in splits)
+        series = _scalar(connection, "SELECT count(DISTINCT series_key) FROM sampled WHERE split IS NOT NULL")
         route_days = _scalar(
             connection,
-            "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM sampled",
+            "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) "
+            "FROM sampled WHERE split IS NOT NULL",
         )
-        bounds = connection.execute("SELECT min(departure_date), max(departure_date) FROM sampled").fetchone()
-        coverage = _dict_rows(
-            connection,
-            """
-            SELECT ttd_band AS band, count(*) AS rows, sum(CASE WHEN eligible THEN 1 ELSE 0 END) AS eligible
-            FROM sampled
-            GROUP BY ttd_band
-            ORDER BY ttd_band
-            """,
+        stats = DatasetStats(
+            run_id=run_id,
+            rows=total_rows,
+            labelled_rows=labelled_rows,
+            series=series,
+            route_days=route_days,
+            splits=splits,
+            duration_seconds=round(time.perf_counter() - started, 3),
+            profile=profile,
         )
-        route_days_total = _scalar(
-            connection,
-            "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM base_all",
-        )
-        sampled_route_days = _scalar(
-            connection,
-            "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) FROM base_sampled",
-        )
-        domain_route_days = _scalar(
-            connection,
-            f"""
-            SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR))
-            FROM base_all
-            WHERE hours_to_departure BETWEEN {config.protocol.forward_min_hours_to_departure}
-                AND {config.protocol.forward_max_hours_to_departure}
-            """,
-        )
-        departure_dates = _scalar(connection, "SELECT count(DISTINCT departure_date) FROM sampled")
-        missing_dates = [
-            str(row[0])
-            for row in connection.execute(
-                f"""
-                SELECT CAST(day AS DATE)
-                FROM generate_series(
-                    DATE '{config.protocol.forward_start.isoformat()}',
-                    DATE '{config.protocol.forward_end.isoformat()}',
-                    INTERVAL 1 DAY
-                ) AS calendar(day)
-                EXCEPT
-                SELECT departure_date FROM sampled
-                ORDER BY 1
-                """
-            ).fetchall()
-        ]
-        null_counts = connection.execute(
-            "SELECT "
-            + ", ".join(f'sum(CASE WHEN "{name}" IS NULL THEN 1 ELSE 0 END)' for name in spec.names)
-            + " FROM sampled"
-        ).fetchone()
-        if null_counts is None:
-            raise DatasetError("forward feature missingness query returned no row")
-        feature_missingness = {
-            name: round(float(count or 0) / rows, 6) for name, count in zip(spec.names, null_counts, strict=True)
-        }
-        out_dir.mkdir(parents=True, exist_ok=True)
-        forward_path = out_dir / "forward.parquet"
-        connection.execute(
-            f"COPY (SELECT {selected} FROM sampled "
-            f"ORDER BY series_key, snapshot_at, bin_regime, bin_index) "
-            f"TO '{sql_string(forward_path.as_posix())}' (FORMAT parquet, COMPRESSION zstd)"
-        )
-        roles_payload = {
-            "version": 2,
-            "features": list(spec.names),
-            "candidate_feature": [],
-            "labels": [],
-            "audit": [name for name in AUDIT_COLUMNS if name not in set(spec.names)],
-            "grid": ["eligible", "check_at", "check_lag_h"],
-        }
-        roles_bytes = (json.dumps(roles_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        roles_path = out_dir / "forward_column_roles.json"
-        roles_path.write_bytes(roles_bytes)
+        _quality_gates(stats, profile, config)
+        warnings: list[str] = []
+        if source.build_id is None:
+            warnings.append("source is a glob, not a pointer; build id is unknown")
+        if total_rows > PANEL_TARGET_ROWS:
+            warnings.append(f"panel has {total_rows} rows; above the {PANEL_TARGET_ROWS:,} target, reduce sample_rate")
+        if total_rows < PANEL_MIN_ROWS:
+            warnings.append(f"panel has {total_rows} rows; below the {PANEL_MIN_ROWS:,} target, raise sample_rate")
+        if not chain_stats.strict and (chain_stats.ambiguous_predecessors or chain_stats.ambiguous_successors):
+            warnings.append(
+                "ambiguous chain candidates: "
+                f"{chain_stats.ambiguous_predecessors} predecessors / "
+                f"{chain_stats.ambiguous_successors} successors; run --strict-chains"
+            )
         source_inventory = _source_inventory(connection, source)
+        if not source_inventory:
+            warnings.append("source inventory is empty; the scanned file set is not localisable")
         git_sha_end, git_dirty_end, git_untracked_end = _git_state()
-        forward_manifest = {
-            "forward": True,
+        if (git_sha_end, git_dirty_end, git_untracked_end) != (git_sha, git_dirty, git_untracked):
+            warnings.append("git state changed during the run; the manifest keeps the start state")
+        stats = replace(stats, warnings=tuple(warnings))
+
+        # Digest before writing: a failed gate or digest query must not leave plausible Parquet files.
+        digests = {split: _content_digest(connection, split, columns) for split in split_names} if write_splits else {}
+        dataset_files: list[dict[str, Any]] = []
+        if write_splits:
+            dataset_dir.mkdir(parents=True, exist_ok=True)
+            for split in split_names:
+                target = dataset_dir / f"{split}.parquet"
+                connection.execute(
+                    f"COPY (SELECT {selected} FROM sampled WHERE split = '{split}' "
+                    f"ORDER BY series_key, snapshot_at, bin_regime, bin_index) "
+                    f"TO '{sql_string(target.as_posix())}' (FORMAT parquet, COMPRESSION zstd)"
+                )
+                dataset_files.append(
+                    {
+                        "split": split,
+                        "path": f"dataset/{target.name}",
+                        "bytes": target.stat().st_size,
+                        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                        **digests[split],
+                    }
+                )
+
+        temp_peak_bytes = temp_sampler.stop() if temp_sampler is not None else 0
+        stats = replace(stats, temp_peak_bytes=temp_peak_bytes)
+        roles_payload = column_roles(active_spec, candidate_features)
+        roles_bytes = (json.dumps(roles_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        manifest = {
+            "manifest_version": 3,
             "run_id": run_id,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "source": source.label,
             "source_rows": source_rows,
             "source_inventory": source_inventory,
+            "dataset_peak_rss_kb": _peak_rss_kb(),
+            "duckdb_temp_peak_bytes": temp_peak_bytes,
+            "duckdb_temp_sampled": temp_sampler is not None,
             "git_sha": git_sha,
             "git_dirty": git_dirty,
             "git_untracked": list(git_untracked),
-            "config_sha256": config.hash(),
-            "feature_spec_sha256": hashlib.sha256(json.dumps(list(spec.names)).encode()).hexdigest(),
-            "column_roles": roles_path.name,
-            "column_roles_sha256": hashlib.sha256(roles_bytes).hexdigest(),
-            "columns": list(columns),
-            "departure_start": config.protocol.forward_start.isoformat(),
-            "departure_end": config.protocol.forward_end.isoformat(),
-            "min_hours_to_departure": config.protocol.forward_min_hours_to_departure,
-            "max_hours_to_departure": config.protocol.forward_max_hours_to_departure,
-            "forward_sample_rate": config.protocol.forward_sample_rate,
-            "rows": rows,
-            "series": series,
-            "route_days": route_days,
-            "route_days_total": route_days_total,
-            "sampled_route_days": sampled_route_days,
-            "route_days_with_domain_rows": domain_route_days,
-            "departure_dates": departure_dates,
-            "missing_departure_dates": missing_dates,
-            "missing_departure_reason": ("13-18 October scraper outage" if missing_dates else None),
-            "feature_missingness": feature_missingness,
-            "departure_bounds": None if bounds is None else [str(bounds[0]), str(bounds[1])],
-            "coverage": coverage,
-            "chains": chain_stats.to_dict(),
             "git_sha_end": git_sha_end,
             "git_dirty_end": git_dirty_end,
             "git_untracked_end": list(git_untracked_end),
-            "runtime_seconds": round(time.perf_counter() - started, 3),
-            "peak_rss_kb": _peak_rss_kb(),
-            "threads": threads,
+            "uv_lock_sha256": _lock_sha256(),
             "cli_argv": list(cli_argv or ()),
+            "threads": threads,
             "duckdb_settings": _duckdb_settings(connection),
-            "artifact_sha256": hashlib.sha256(forward_path.read_bytes()).hexdigest(),
+            "feature_spec_sha256": hashlib.sha256(json.dumps(list(spec.names)).encode()).hexdigest(),
+            "active_feature_spec_sha256": hashlib.sha256(json.dumps(list(active_spec.names)).encode()).hexdigest(),
+            "silver_build_id": source.build_id,
+            "silver_manifest_sha256": source.manifest_sha256,
+            "config_sha256": config.hash(),
+            "calendar_version": calendar.dataset_version(),
+            "calendar_feature_set": calendar_set,
+            "features": list(active_spec.names),
+            "candidate_features": [feature.name for feature in candidate_features],
+            "build_features": list(spec.names),
+            "analog_departures": {
+                "enabled": bool(analog_offsets),
+                "offsets_days": list(analog_offsets),
+                "configured_offsets_days": list(config.features.analog_departure_offsets_days),
+                "study": study,
+            },
+            "column_roles": "column_roles.json",
+            "column_roles_sha256": hashlib.sha256(roles_bytes).hexdigest(),
+            "chains": {
+                "strict": chain_stats.strict,
+                "link_tolerance_seconds": LINK_TOLERANCE_SECONDS,
+                "base_series": chain_stats.base_series,
+                "split_series": chain_stats.split_series,
+                "links": chain_stats.links,
+                "link_rate": chain_stats.link_rate,
+            },
+            "strict_chains": strict_chains,
+            "resample": {
+                "outer_bin_hours": config.resample.outer_bin_hours,
+                "outer_threshold_hours": config.resample.outer_threshold_hours,
+                "inner_bin_hours": config.resample.inner_bin_hours,
+            },
+            "sampler": {
+                "kind": "route_day_sha256",
+                "seed": config.sample.seed,
+                "sample_rate": config.sample.sample_rate,
+                "max_route_days": config.sample.max_route_days,
+            },
+            "dataset_files": dataset_files,
+            "splits": {
+                "train_end": config.splits.train_end.isoformat(),
+                "validation_select": [
+                    config.splits.validation_select_start.isoformat(),
+                    config.splits.validation_select_end.isoformat(),
+                ],
+                "validation_calibrate": [
+                    config.splits.validation_calibrate_start.isoformat(),
+                    config.splits.validation_calibrate_end.isoformat(),
+                ],
+                "test": [config.splits.test_start.isoformat(), config.splits.test_end.isoformat()],
+            },
+            "sample": {
+                "sample_rate": config.sample.sample_rate,
+                "max_route_days": config.sample.max_route_days,
+                "seed": config.sample.seed,
+            },
+            "label": {
+                "estimand": config.label.estimand,
+                "horizon_hours": config.label.horizon_hours,
+                "check_window_hours": list(config.label.check_window_hours),
+                "headroom_pct": list(config.label.headroom_pct),
+                "min_hours_to_departure": config.label.min_hours_to_departure,
+                "max_hours_to_departure": config.label.max_hours_to_departure,
+            },
+            "stats": stats.to_dict(),
+            "package_versions": _package_versions(),
+            "warnings": list(warnings),
         }
-        (out_dir / "forward_manifest.json").write_text(
-            json.dumps(forward_manifest, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+        profile_bytes = (json.dumps(stats.to_dict(), indent=2, sort_keys=True, default=str) + "\n").encode("utf-8")
+        manifest["profile_sha256"] = hashlib.sha256(profile_bytes).hexdigest()
+        _phase("splits and manifest", build_started)
+        (out_dir / "column_roles.json").write_bytes(roles_bytes)
+        (out_dir / "dataset_manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
         )
-        return DatasetStats(
-            run_id=run_id,
-            rows=rows,
-            labelled_rows=0,
-            series=series,
-            route_days=route_days,
-            splits=(),
-            duration_seconds=round(time.perf_counter() - started, 3),
-            profile={"forward": forward_manifest},
-        )
-    split_names = ("train", "validation_select", "validation_calibrate", "test")
-    splits = _split_stats(connection)
-    profile = _profile(connection, chain_stats, source_sql, config)
-    build_started = _phase("profile audits", build_started)
-    if {item.split for item in splits} != set(split_names):
-        raise DatasetError(f"missing split(s): {sorted({item.split for item in splits})}")
-
-    total_rows = sum(item.rows for item in splits)
-    labelled_rows = sum(item.labelled for item in splits)
-    series = _scalar(connection, "SELECT count(DISTINCT series_key) FROM sampled WHERE split IS NOT NULL")
-    route_days = _scalar(
-        connection,
-        "SELECT count(DISTINCT route_id || '|' || CAST(departure_date AS VARCHAR)) "
-        "FROM sampled WHERE split IS NOT NULL",
-    )
-    stats = DatasetStats(
-        run_id=run_id,
-        rows=total_rows,
-        labelled_rows=labelled_rows,
-        series=series,
-        route_days=route_days,
-        splits=splits,
-        duration_seconds=round(time.perf_counter() - started, 3),
-        profile=profile,
-    )
-    _quality_gates(stats, profile, config)
-    warnings: list[str] = []
-    if source.build_id is None:
-        warnings.append("source is a glob, not a pointer; build id is unknown")
-    if total_rows > 5_000_000:
-        warnings.append(f"panel has {total_rows} rows; above the 5M target, reduce sample_rate")
-    if total_rows < 2_000_000:
-        warnings.append(f"panel has {total_rows} rows; below the 2M target, raise sample_rate")
-    if not chain_stats.strict and (chain_stats.ambiguous_predecessors or chain_stats.ambiguous_successors):
-        warnings.append(
-            "ambiguous chain candidates: "
-            f"{chain_stats.ambiguous_predecessors} predecessors / "
-            f"{chain_stats.ambiguous_successors} successors; run --strict-chains"
-        )
-    source_inventory = _source_inventory(connection, source)
-    if not source_inventory:
-        warnings.append("source inventory is empty; the scanned file set is not localisable")
-    git_sha_end, git_dirty_end, git_untracked_end = _git_state()
-    if (git_sha_end, git_dirty_end, git_untracked_end) != (git_sha, git_dirty, git_untracked):
-        warnings.append("git state changed during the run; the manifest keeps the start state")
-    stats = replace(stats, warnings=tuple(warnings))
-
-    # Digest before writing: a failed gate or digest query must not leave plausible Parquet files.
-    digests = {split: _content_digest(connection, split, columns) for split in split_names} if write_splits else {}
-    dataset_files: list[dict[str, Any]] = []
-    if write_splits:
-        dataset_dir.mkdir(parents=True, exist_ok=True)
-        for split in split_names:
-            target = dataset_dir / f"{split}.parquet"
-            connection.execute(
-                f"COPY (SELECT {selected} FROM sampled WHERE split = '{split}' "
-                f"ORDER BY series_key, snapshot_at, bin_regime, bin_index) "
-                f"TO '{sql_string(target.as_posix())}' (FORMAT parquet, COMPRESSION zstd)"
-            )
-            dataset_files.append(
-                {
-                    "split": split,
-                    "path": f"dataset/{target.name}",
-                    "bytes": target.stat().st_size,
-                    "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
-                    **digests[split],
-                }
-            )
-
-    roles_payload = column_roles(active_spec, candidate_features)
-    roles_bytes = (json.dumps(roles_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    manifest = {
-        "manifest_version": 3,
-        "run_id": run_id,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "source": source.label,
-        "source_rows": source_rows,
-        "source_inventory": source_inventory,
-        "dataset_peak_rss_kb": _peak_rss_kb(),
-        "git_sha": git_sha,
-        "git_dirty": git_dirty,
-        "git_untracked": list(git_untracked),
-        "git_sha_end": git_sha_end,
-        "git_dirty_end": git_dirty_end,
-        "git_untracked_end": list(git_untracked_end),
-        "uv_lock_sha256": _lock_sha256(),
-        "cli_argv": list(cli_argv or ()),
-        "threads": threads,
-        "duckdb_settings": _duckdb_settings(connection),
-        "feature_spec_sha256": hashlib.sha256(json.dumps(list(spec.names)).encode()).hexdigest(),
-        "active_feature_spec_sha256": hashlib.sha256(json.dumps(list(active_spec.names)).encode()).hexdigest(),
-        "silver_build_id": source.build_id,
-        "silver_manifest_sha256": source.manifest_sha256,
-        "config_sha256": config.hash(),
-        "calendar_version": calendar.dataset_version(),
-        "calendar_feature_set": calendar_set,
-        "features": list(active_spec.names),
-        "candidate_features": [feature.name for feature in candidate_features],
-        "build_features": list(spec.names),
-        "analog_departures": {
-            "enabled": bool(analog_offsets),
-            "offsets_days": list(analog_offsets),
-            "configured_offsets_days": list(config.features.analog_departure_offsets_days),
-            "study": study,
-        },
-        "column_roles": "column_roles.json",
-        "column_roles_sha256": hashlib.sha256(roles_bytes).hexdigest(),
-        "chains": {
-            "strict": chain_stats.strict,
-            "link_tolerance_seconds": LINK_TOLERANCE_SECONDS,
-            "base_series": chain_stats.base_series,
-            "split_series": chain_stats.split_series,
-            "links": chain_stats.links,
-            "link_rate": chain_stats.link_rate,
-        },
-        "strict_chains": strict_chains,
-        "resample": {
-            "outer_bin_hours": config.resample.outer_bin_hours,
-            "outer_threshold_hours": config.resample.outer_threshold_hours,
-            "inner_bin_hours": config.resample.inner_bin_hours,
-        },
-        "sampler": {
-            "kind": "route_day_sha256",
-            "seed": config.sample.seed,
-            "sample_rate": config.sample.sample_rate,
-            "max_route_days": config.sample.max_route_days,
-        },
-        "dataset_files": dataset_files,
-        "splits": {
-            "train_end": config.splits.train_end.isoformat(),
-            "validation_select": [
-                config.splits.validation_select_start.isoformat(),
-                config.splits.validation_select_end.isoformat(),
-            ],
-            "validation_calibrate": [
-                config.splits.validation_calibrate_start.isoformat(),
-                config.splits.validation_calibrate_end.isoformat(),
-            ],
-            "test": [config.splits.test_start.isoformat(), config.splits.test_end.isoformat()],
-        },
-        "sample": {
-            "sample_rate": config.sample.sample_rate,
-            "max_route_days": config.sample.max_route_days,
-            "seed": config.sample.seed,
-        },
-        "label": {
-            "estimand": config.label.estimand,
-            "horizon_hours": config.label.horizon_hours,
-            "check_window_hours": list(config.label.check_window_hours),
-            "headroom_pct": list(config.label.headroom_pct),
-            "min_hours_to_departure": config.label.min_hours_to_departure,
-            "max_hours_to_departure": config.label.max_hours_to_departure,
-        },
-        "stats": stats.to_dict(),
-        "package_versions": _package_versions(),
-        "warnings": list(warnings),
-    }
-    profile_bytes = (json.dumps(stats.to_dict(), indent=2, sort_keys=True, default=str) + "\n").encode("utf-8")
-    manifest["profile_sha256"] = hashlib.sha256(profile_bytes).hexdigest()
-    _phase("splits and manifest", build_started)
-    (out_dir / "column_roles.json").write_bytes(roles_bytes)
-    (out_dir / "dataset_manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
-    )
-    (out_dir / "profile.json").write_bytes(profile_bytes)
-    return stats
+        (out_dir / "profile.json").write_bytes(profile_bytes)
+        return stats
+    finally:
+        if temp_sampler is not None:
+            temp_sampler.stop()

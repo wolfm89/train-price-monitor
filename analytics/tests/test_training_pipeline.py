@@ -50,6 +50,7 @@ from tpm_analytics.training.dataset import (
     DatasetError,
     DatasetStats,
     SplitStats,
+    TempPeakSampler,
     _final_columns,
     _git_state,
     _source_inventory,
@@ -1711,13 +1712,78 @@ def test_v2_row_in_a_split_fails(tmp_path: Path) -> None:
     config = replace(config, sample=replace(config.sample, sample_rate=0.05))
     connection = duckdb.connect()
     try:
-        with pytest.raises(DatasetError, match="v2"):
+        with pytest.raises(DatasetError, match="era-invalid"):
             build_dataset(
                 connection,
                 SourceSpec(glob=str(source), label="v2", build_id=None, manifest_sha256=None),
                 config,
                 tmp_path / "run-v2",
                 run_id="v2",
+            )
+    finally:
+        connection.close()
+
+
+def test_unpriced_v2_row_in_a_split_fails(tmp_path: Path) -> None:
+    v2 = _row(
+        observed_at=datetime(2026, 7, 1, 6, 0),
+        departure=datetime(2026, 7, 10, 10, 0),
+        route="8011160-8000261",
+        train="ICE1",
+        fare=100.0,
+        schema_version=2,
+        journey_id="journey-1",
+    )
+    v2["fare_lowest_eur"] = None
+    source = tmp_path / "v2-unpriced.parquet"
+    _write_silver(source, [v2])
+    config = load_config(_config(tmp_path))
+    config = replace(config, sample=replace(config.sample, sample_rate=0.05))
+    connection = duckdb.connect()
+    try:
+        with pytest.raises(DatasetError, match="era-invalid"):
+            build_dataset(
+                connection,
+                SourceSpec(glob=str(source), label="v2", build_id=None, manifest_sha256=None),
+                config,
+                tmp_path / "run-v2-unpriced",
+                run_id="v2-unpriced",
+            )
+    finally:
+        connection.close()
+
+
+def test_post_cutover_v1_row_in_a_split_fails(tmp_path: Path) -> None:
+    row = _row(
+        observed_at=datetime(2026, 11, 14, 8, 0),
+        departure=datetime(2026, 11, 20, 10, 0),
+        route="8011160-8000261",
+        train="ICE1",
+        fare=100.0,
+    )
+    source = tmp_path / "post-cutover-v1.parquet"
+    _write_silver(source, [row])
+    config_path = _config(tmp_path)
+    raw = json.loads(config_path.read_text())
+    raw["splits"] = {
+        "train_end": "2026-10-31",
+        "validation_select_start": "2026-11-01",
+        "validation_select_end": "2026-11-05",
+        "validation_calibrate_start": "2026-11-06",
+        "validation_calibrate_end": "2026-11-10",
+        "test_start": "2026-11-11",
+        "test_end": "2026-11-30",
+    }
+    config_path.write_text(json.dumps(raw))
+    connection = duckdb.connect()
+    try:
+        with pytest.raises(DatasetError, match="era-invalid"):
+            build_dataset(
+                connection,
+                SourceSpec(glob=str(source), label="v1", build_id=None, manifest_sha256=None),
+                load_config(config_path),
+                tmp_path / "run-post-cutover-v1",
+                run_id="post-cutover-v1",
             )
     finally:
         connection.close()
@@ -2148,6 +2214,266 @@ def test_v2_overlap_audit_splits_merges_and_missing_counterpart(tmp_path: Path) 
     assert audit["merge_rate"] == pytest.approx(1.0)
     assert audit["same_itinerary_merges"] == 0
     assert audit["different_itinerary_merges"] == 2
+
+
+def test_v2_identity_audit_counts_mid_stream_id_changes(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 20, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-b",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 12, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["rows"] == 3
+    assert audit["journeys"] == 2
+    assert audit["itineraries"] == 1
+    assert audit["id_windows"] == 2
+    assert audit["mid_stream_windows"] == 1
+    assert audit["mid_stream_share"] == pytest.approx(0.5)
+    assert audit["id_switches"] == 2
+    assert audit["recurring_itineraries"] == 1
+    assert audit["multi_id_itineraries"] == 1
+    assert audit["three_plus_id_itineraries"] == 0
+    assert audit["journey_id_class_multi_series"] == 0
+    assert audit["journey_id_multi_class"] == 0
+    assert audit["v2_canonical_rows"] == 3
+    assert audit["observations_per_itinerary"] == pytest.approx(3.0)
+    assert audit["single_observation_share"] == pytest.approx(0.0)
+    assert audit["id_transitions"] == 2
+    assert audit["switch_rate"] == pytest.approx(1.0)
+    manifest = json.loads((out / "dataset_manifest.json").read_text())
+    assert isinstance(manifest["duckdb_temp_peak_bytes"], int)
+
+
+def test_v2_identity_audit_collapses_same_scrape_ids(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 20, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-b",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-b",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["rows"] == 3
+    assert audit["v2_canonical_rows"] == 2
+    assert audit["journeys"] == 2
+    assert audit["itineraries"] == 1
+    assert audit["id_windows"] == 2
+    assert audit["mid_stream_windows"] == 1
+    assert audit["id_switches"] == 1
+    assert audit["recurring_itineraries"] == 0
+    assert audit["id_transitions"] == 1
+    assert audit["switch_rate"] == pytest.approx(1.0)
+
+
+def test_v2_identity_audit_counts_ids_in_both_classes(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 20, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            service_class=1,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=120.0,
+            service_class=2,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["itineraries"] == 2
+    assert audit["journey_id_multi_class"] == 1
+    assert audit["journey_id_class_pairs"] == 2
+    assert audit["journey_id_class_multi_series"] == 0
+
+
+def test_v2_identity_audit_counts_rekeyed_chain_links(tmp_path: Path) -> None:
+    departure = datetime(2026, 8, 25, 10, 0)
+    rows = [
+        _row(
+            observed_at=datetime(2026, 8, 17, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 18, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 19, 10, 0),
+            departure=departure,
+            arrival_planned=departure + timedelta(hours=4, minutes=16),
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 20, 10, 0),
+            departure=departure,
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+        _row(
+            observed_at=datetime(2026, 8, 21, 10, 0),
+            departure=departure,
+            arrival_planned=departure + timedelta(hours=4, minutes=32),
+            route="identity",
+            train="ICE-ID",
+            fare=80.0,
+            schema_version=2,
+            journey_id="journey-a",
+        ),
+    ]
+    _, out = _build_chain_dataset(tmp_path, rows)
+    audit = json.loads((out / "profile.json").read_text())["profile"]["v2_identity"]
+
+    assert audit["v2_chain_links"] == 3
+    assert audit["v2_links_with_ids"] == audit["v2_chain_links"]
+    assert audit["v2_links_crossing_id"] == 0
+    assert audit["v2_id_continuations_linked"] == 3
+
+
+def test_forward_window_after_v2_cutover_fails(tmp_path: Path) -> None:
+    source = tmp_path / "forward.parquet"
+    _write_silver(source, _rows())
+    config = load_config(_config(tmp_path))
+    config = replace(
+        config,
+        protocol=replace(
+            config.protocol,
+            forward_start=date(2026, 11, 1),
+            forward_end=date(2026, 11, 20),
+            forward_sample_rate=1.0,
+        ),
+    )
+    connection = duckdb.connect()
+    try:
+        with pytest.raises(DatasetError, match="forward window must end before the v2 cutover"):
+            build_dataset(
+                connection,
+                SourceSpec(glob=str(source), label="forward", build_id="forward", manifest_sha256=None),
+                config,
+                tmp_path / "forward-run",
+                run_id="forward",
+                write_splits=False,
+                forward=True,
+            )
+    finally:
+        connection.close()
+
+
+def test_temp_peak_sampler_records_growth(tmp_path: Path) -> None:
+    directory = tmp_path / "duckdb-tmp"
+    directory.mkdir()
+    (directory / "first").write_bytes(b"x" * 1024)
+    sampler = TempPeakSampler(directory, interval_seconds=0.01)
+    sampler.start()
+    (directory / "second").write_bytes(b"y" * 2048)
+    assert sampler.stop() == 3072
+
+
+def test_temp_peak_is_wired_into_manifest(tmp_path: Path) -> None:
+    source = tmp_path / "temp-peak.parquet"
+    _write_silver(source, _rows())
+    config = load_config(_config(tmp_path))
+    temp_dir = tmp_path / "db-temp"
+    temp_dir.mkdir()
+    (temp_dir / "sentinel").write_bytes(b"x" * 4096)
+    connection = duckdb.connect()
+    try:
+        connection.execute(f"SET temp_directory = '{temp_dir.as_posix()}'")
+        stats = build_dataset(
+            connection,
+            SourceSpec(glob=str(source), label="temp", build_id="temp", manifest_sha256=None),
+            config,
+            tmp_path / "temp-run",
+            run_id="temp-run",
+        )
+    finally:
+        connection.close()
+
+    manifest = json.loads((tmp_path / "temp-run" / "dataset_manifest.json").read_text())
+    assert stats.temp_peak_bytes >= 4096
+    assert manifest["duckdb_temp_peak_bytes"] == stats.temp_peak_bytes
+    assert manifest["duckdb_temp_sampled"] is True
+    assert manifest["duckdb_settings"]["temp_directory"] == str(temp_dir.resolve())
 
 
 def test_berlin_week_handles_dst_boundaries() -> None:
@@ -6822,6 +7148,9 @@ def test_cli_profile_and_full_run(tmp_path: Path) -> None:
     assert "a24" in profile_json["profile"]
     assert profile_json["profile"]["label_era"]
     assert profile_json["profile"]["label_week"]
+    label_censored = {(item["split"], item["band"]): item["censored"] for item in profile_json["profile"]["label"]}
+    for item in profile_json["profile"]["censored_band"]:
+        assert item["censored"] == label_censored[(item["split"], item["band"])]
     assert all("successor_60" in group for group in profile_json["profile"]["journey"]["groups"])
     assert "end_of_observation_at_risk" in profile_json["profile"]["journey"]
 
@@ -6871,6 +7200,7 @@ def test_cli_profile_and_full_run(tmp_path: Path) -> None:
     assert "Prevalence:" in report_text
     assert "average precision" in report_text
     assert "| split | rows | series | chains |" in report_text
+    assert "| split | TTD band | labelled rows | censored |" in report_text
     manifest_json = json.loads((run_out / "manifest.json").read_text())
     assert manifest_json["evaluation_on_test"] is False
     assert "test" not in manifest_json["model"]

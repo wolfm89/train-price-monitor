@@ -133,7 +133,7 @@ directly.
 | ---------------------------- | --------- | ------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `DUCKDB_EXTENSION_DIR`       | Analytics | unset              | developer | Directory with the bundled httpfs extension for local S3 reads (`mise run //analytics:httpfs`); required for `--source s3://…`. |
 | `TRAIN_DUCKDB_MEMORY_LIMIT`  | Analytics | `6GB`              | developer | DuckDB memory limit for the local training builder.                                                                             |
-| `TRAIN_DUCKDB_MAX_TEMP_SIZE` | Analytics | `20GB`             | developer | DuckDB spill cap for the local training builder.                                                                                |
+| `TRAIN_DUCKDB_MAX_TEMP_SIZE` | Analytics | `100GB`            | developer | DuckDB spill cap for the local training builder; the 10 % backtest measured 39.1 GiB.                                           |
 
 ## Alerting
 
