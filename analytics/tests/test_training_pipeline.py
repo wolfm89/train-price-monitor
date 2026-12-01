@@ -947,6 +947,7 @@ def test_analog_departure_match_uses_berlin_local_time_across_dst(tmp_path: Path
                 config,
                 out,
                 run_id=f"dst-{label}",
+                reserved_blocks=(),
             )
             row = connection.execute(
                 "SELECT analog_d1_price_ratio FROM read_parquet(?) "
@@ -1788,6 +1789,7 @@ def test_post_cutover_v1_row_in_a_split_fails(tmp_path: Path) -> None:
                 load_config(config_path),
                 tmp_path / "run-post-cutover-v1",
                 run_id="post-cutover-v1",
+                reserved_blocks=(),
             )
     finally:
         connection.close()

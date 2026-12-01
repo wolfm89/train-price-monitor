@@ -10,6 +10,7 @@ from typing import Any
 import duckdb
 
 from tpm_analytics.training.chains import build_chain_map
+from tpm_analytics.training.features import CATEGORICAL, feature_spec
 from tpm_analytics.training.identity import LINK_TOLERANCE_SECONDS, SAME_SCRAPE_ORDER, series_key_sql
 
 
@@ -699,18 +700,15 @@ def v2_identity_audit(connection: duckdb.DuckDBPyConnection, source_sql: str) ->
 
 
 SOURCE_ERA_SQL = (
-    "CASE WHEN coalesce(schema_version, 1) = 1 THEN 'v1' WHEN source_profile = 'dbnav' THEN 'v2-nav' ELSE 'v2-web' END"
+    "CASE WHEN coalesce(schema_version, 1) = 1 THEN 'v1' "
+    "WHEN source_profile = 'dbnav' THEN 'v2-nav' "
+    "WHEN source_profile = 'dbweb' THEN 'v2-web' "
+    "ELSE 'v2-other' END"
 )
-SOURCE_ERA_ORDER = ("v1", "v2-web", "v2-nav")
+SOURCE_ERA_ORDER = ("v1", "v2-web", "v2-nav", "v2-other")
 SHIFT_PAIR_HOURS = 72
 SHIFT_PRICE_HOURS = 36
-VOCABULARY_COLUMNS = (
-    "train_type",
-    "origin_state",
-    "dest_state",
-    "origin_station_category",
-    "dest_station_category",
-)
+VOCABULARY_COLUMNS = tuple(feature.name for feature in feature_spec("none").features if feature.kind == CATEGORICAL)
 
 
 def _shift_continuation(
@@ -809,16 +807,17 @@ def _shift_continuation(
 
 
 def source_shift_audit(
-    connection: duckdb.DuckDBPyConnection, source_sql: str, *, train_end: str
+    connection: duckdb.DuckDBPyConnection, source_sql: str, *, baseline_end: str
 ) -> dict[str, Any] | None:
     """Describe the source eras and what changes at each boundary.
 
-    Eras: ``v1`` (schema 1), ``v2-web`` (schema 2, DB web API) and ``v2-nav`` (schema 2, DB
-    Navigator API). Each boundary reports identical-itinerary-key continuation and price
-    continuity, next to a same-era control ``SHIFT_PAIR_HOURS`` after the boundary (or before it
-    when the later era is too short). Vocabulary drift is the share of each later era's rows whose
-    categorical value never occurs in the v1 training departures (``departure_date <= train_end``).
-    Descriptive only; nothing here feeds a feature or a label.
+    Eras: ``v1`` (schema 1), ``v2-web`` (schema 2, DB web API), ``v2-nav`` (schema 2, DB
+    Navigator API) and ``v2-other`` (any other v2 ``source_profile``). Each boundary reports
+    identical-itinerary-key continuation and price continuity, next to a same-era control
+    ``SHIFT_PAIR_HOURS`` after the boundary (omitted when the later era is too short, never falling
+    back into the earlier era). Vocabulary drift is the share of each later era's rows whose
+    categorical value never occurs in the v1 baseline departures
+    (``departure_date <= baseline_end``). Descriptive only; nothing here feeds a feature or label.
     """
     eras = connection.execute(
         f"""
@@ -838,7 +837,10 @@ def source_shift_audit(
         """
     ).fetchall()
     present = {str(row[0]): row for row in eras}
-    ordered = [era for era in SOURCE_ERA_ORDER if era in present]
+    ordered = sorted(
+        (era for era in SOURCE_ERA_ORDER if era in present),
+        key=lambda era: (present[era][2], SOURCE_ERA_ORDER.index(era)),
+    )
     if len(ordered) < 2:
         return None
     era_rows = [
@@ -854,97 +856,101 @@ def source_shift_audit(
         for era in ordered
     ]
     boundaries_at = [
-        (ordered[index], ordered[index + 1], str(present[ordered[index + 1]][2])) for index in range(len(ordered) - 1)
+        (ordered[index], ordered[index + 1], str(present[ordered[index + 1]][2]))
+        for index in range(len(ordered) - 1)
+        if present[ordered[index]][2] < present[ordered[index + 1]][2]
     ]
-    window = 2 * SHIFT_PAIR_HOURS
-    bounds_sql = " OR ".join(
-        f"(observed_at >= TIMESTAMP '{at}' - INTERVAL {window} HOUR "
-        f"AND observed_at < TIMESTAMP '{at}' + INTERVAL {window} HOUR)"
-        for _, _, at in boundaries_at
-    )
-    connection.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE shift_rows AS
-        SELECT
-            {SOURCE_ERA_SQL} AS era,
-            route_id,
-            departure_date,
-            observed_at,
-            fare_lowest_eur AS price_eur,
-            {series_key_sql()} AS series_key
-        FROM {source_sql}
-        WHERE observed_at < departure_planned AND ({bounds_sql})
-        """
-    )
-    boundaries: list[dict[str, Any]] = []
-    for before_era, after_era, at in boundaries_at:
-        result = _shift_continuation(connection, before_era, after_era, at)
-        control_at = connection.execute(
-            f"SELECT CAST(TIMESTAMP '{at}' + INTERVAL {SHIFT_PAIR_HOURS} HOUR AS VARCHAR)"
-        ).fetchone()
-        control = _shift_continuation(connection, after_era, after_era, str(control_at[0])) if control_at else None
-        if control is None or control["series"] == 0:
-            control_at = connection.execute(
-                f"SELECT CAST(TIMESTAMP '{at}' - INTERVAL {SHIFT_PAIR_HOURS} HOUR AS VARCHAR)"
-            ).fetchone()
-            control = (
-                _shift_continuation(connection, before_era, before_era, str(control_at[0])) if control_at else None
+    try:
+        boundaries: list[dict[str, Any]] = []
+        if boundaries_at:
+            after_window = 2 * SHIFT_PAIR_HOURS
+            bounds_sql = " OR ".join(
+                f"(observed_at >= TIMESTAMP '{at}' - INTERVAL {SHIFT_PAIR_HOURS} HOUR "
+                f"AND observed_at < TIMESTAMP '{at}' + INTERVAL {after_window} HOUR)"
+                for _, _, at in boundaries_at
             )
-        result["control"] = control
-        boundaries.append(result)
-
-    vocabulary_select = ", ".join(f"CAST({column} AS VARCHAR) AS {column}" for column in VOCABULARY_COLUMNS)
-    connection.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE shift_vocabulary AS
-        SELECT
-            {SOURCE_ERA_SQL} AS era,
-            coalesce(schema_version, 1) = 1 AND departure_date <= DATE '{train_end}' AS training,
-            {vocabulary_select},
-            count(*) AS rows
-        FROM {source_sql}
-        WHERE observed_at < departure_planned
-        GROUP BY ALL
-        """
-    )
-    vocabulary: list[dict[str, Any]] = []
-    for column in VOCABULARY_COLUMNS:
-        for era, rows, unseen, top in connection.execute(
-            f"""
-            WITH seen AS (SELECT DISTINCT {column} AS value FROM shift_vocabulary WHERE training),
-            later AS (
+            connection.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE shift_rows AS
                 SELECT
-                    l.era,
-                    l.value,
-                    l.rows,
-                    l.value IS NOT NULL AND s.value IS NULL AS unseen
-                FROM (
-                    SELECT era, {column} AS value, sum(rows) AS rows
-                    FROM shift_vocabulary
-                    WHERE era <> 'v1'
-                    GROUP BY 1, 2
-                ) l
-                LEFT JOIN seen s ON s.value = l.value
+                    {SOURCE_ERA_SQL} AS era,
+                    route_id,
+                    departure_date,
+                    observed_at,
+                    fare_lowest_eur AS price_eur,
+                    {series_key_sql()} AS series_key
+                FROM {source_sql}
+                WHERE observed_at < departure_planned AND ({bounds_sql})
+                """
             )
+            for before_era, after_era, at in boundaries_at:
+                result = _shift_continuation(connection, before_era, after_era, at)
+                control_at = connection.execute(
+                    f"SELECT CAST(TIMESTAMP '{at}' + INTERVAL {SHIFT_PAIR_HOURS} HOUR AS VARCHAR)"
+                ).fetchone()
+                control = (
+                    _shift_continuation(connection, after_era, after_era, str(control_at[0])) if control_at else None
+                )
+                if control is not None and control["series"] == 0:
+                    control = None
+                result["control"] = control
+                boundaries.append(result)
+
+        vocabulary_select = ", ".join(f"CAST({column} AS VARCHAR) AS {column}" for column in VOCABULARY_COLUMNS)
+        connection.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE shift_vocabulary AS
             SELECT
-                era,
-                sum(rows),
-                sum(rows) FILTER (WHERE unseen),
-                list(value || '=' || CAST(rows AS VARCHAR) ORDER BY rows DESC) FILTER (WHERE unseen)
-            FROM later
-            GROUP BY 1
-            ORDER BY 1
+                {SOURCE_ERA_SQL} AS era,
+                coalesce(schema_version, 1) = 1 AND departure_date <= DATE '{baseline_end}' AS training,
+                {vocabulary_select},
+                count(*) AS rows
+            FROM {source_sql}
+            WHERE observed_at < departure_planned
+            GROUP BY ALL
             """
-        ).fetchall():
-            unseen_rows = int(unseen or 0)
-            vocabulary.append(
-                {
-                    "column": column,
-                    "era": str(era),
-                    "rows": int(rows),
-                    "unseen_rows": unseen_rows,
-                    "unseen_share": 0.0 if int(rows) == 0 else unseen_rows / int(rows),
-                    "unseen_values": [str(value) for value in (top or [])[:5]],
-                }
-            )
+        )
+        vocabulary: list[dict[str, Any]] = []
+        for column in VOCABULARY_COLUMNS:
+            for era, rows, unseen, top in connection.execute(
+                f"""
+                WITH seen AS (SELECT DISTINCT {column} AS value FROM shift_vocabulary WHERE training),
+                later AS (
+                    SELECT
+                        l.era,
+                        l.value,
+                        l.rows,
+                        l.value IS NOT NULL AND s.value IS NULL AS unseen
+                    FROM (
+                        SELECT era, {column} AS value, sum(rows) AS rows
+                        FROM shift_vocabulary
+                        WHERE era <> 'v1'
+                        GROUP BY 1, 2
+                    ) l
+                    LEFT JOIN seen s ON s.value = l.value
+                )
+                SELECT
+                    era,
+                    sum(rows),
+                    sum(rows) FILTER (WHERE unseen),
+                    list(value || '=' || CAST(rows AS VARCHAR) ORDER BY rows DESC) FILTER (WHERE unseen)
+                FROM later
+                GROUP BY 1
+                ORDER BY 1
+                """
+            ).fetchall():
+                unseen_rows = int(unseen or 0)
+                vocabulary.append(
+                    {
+                        "column": column,
+                        "era": str(era),
+                        "rows": int(rows),
+                        "unseen_rows": unseen_rows,
+                        "unseen_share": 0.0 if int(rows) == 0 else unseen_rows / int(rows),
+                        "unseen_values": [str(value) for value in (top or [])[:5]],
+                    }
+                )
+    finally:
+        connection.execute("DROP TABLE IF EXISTS shift_rows")
+        connection.execute("DROP TABLE IF EXISTS shift_vocabulary")
     return {"eras": era_rows, "boundaries": boundaries, "vocabulary": vocabulary}

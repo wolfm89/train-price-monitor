@@ -913,12 +913,14 @@ def _report(
             ],
         )
         source_shift_section = (
-            "Source eras: `v1` (schema 1), `v2-web` (schema 2, DB web API) and `v2-nav` (schema 2, "
-            "DB Navigator API). At each boundary, `same key` is the share of itineraries priced at "
+            "Source eras: `v1` (schema 1), `v2-web` (schema 2, DB web API), `v2-nav` (schema 2, "
+            "DB Navigator API) and `v2-other` (any other v2 `source_profile`). At each boundary, "
+            "`same key` is the share of itineraries priced at "
             "a route-day's last scrape before the boundary whose itinerary key is present at its "
             "first scrape after it; the price columns compare each key's last fare before with its "
-            "first fare after (both within 36 h). `control` is the same measurement inside one era "
-            "72 h later (or earlier). A gap between the boundary and its control is a source "
+            "first fare after (both within 36 h). `control` is the same measurement inside the later "
+            "era 72 h after the boundary (omitted when that era is too short). "
+            "A gap between the boundary and its control is a source "
             "change, not normal churn. Vocabulary rows list categorical values that never occur in "
             "the v1 training departures; the encoder maps them to the missing code.\n\n"
             + era_table

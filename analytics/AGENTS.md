@@ -204,22 +204,30 @@ v2-only and mixed-schema input.
   `check_lag_h`) and no label or check-fare columns. The smoke build uses a 5 % route-day sample
   (`protocol.forward.sample_rate`) because the all-route build exceeds the memory ceiling.
   `--score-forward PATH` smoke-scores it with the 14 September refit; no labels or metrics.
-- **Evaluation blocks** are pre-registered in `config/eval-blocks.json` (`training/blocks.py`),
-  separate from `training.json` so a block never changes the training config hash. A `reserved`
-  block (`v1-forward`, `nav-1202`) must not be edited after registration, and nobody reads its
-  labels, prevalence or model scores before the scored 7b run; `test_registered_blocks_are_pinned`
-  makes any edit visible in review. An outcome-free correction made before a reserved block's
-  outcomes are read goes into its `amendments` list (date, fields, reason) and the pin test; the
-  2026-12-01 amendment limits both reserved blocks to 24–168 h (`max_hours_to_departure`) because
-  the 8-day MID scrape tier leaves no next-day check beyond 168 h. Floors count only that domain,
-  and a domain band with no rows fails. A `development` block (`nav-dev`) may be inspected. A block
-  never feeds training, selection, calibration or thresholds. `--eval-block NAME` builds one block
-  with the training features and labels and stops; it refuses `--forward`, `--profile`,
-  `--feature-study`, `--evaluate-test`, `--score-forward` and `--cache-dir`, and a reserved block
-  also needs `--allow-reserved` (final scored run only). A block build reads no row after
-  `observed_end + 28 h`, excludes every other reserved block's snapshot population and must leave
-  the training splits byte-identical; `test_block_build_leaves_the_training_splits_untouched`
-  guards that.
+- **Evaluation blocks** are pre-registered in `config/eval-blocks.json` (`training/blocks.py`,
+  `training/eval_block.py`), separate from `training.json` so a block never changes the training
+  config hash. A `reserved` block (`v1-forward`, `nav-1202`) must not be edited after registration,
+  and nobody reads its labels, prevalence or model scores before the scored 7b run;
+  `test_registered_blocks_are_pinned` pins a canonical-JSON SHA-256 for every reserved block. An
+  outcome-free correction made before a reserved block's outcomes are read goes into its
+  `amendments` list (date, fields, reason) and the pin test; the 2026-12-01 amendment limits both
+  reserved blocks to 24–168 h (`max_hours_to_departure`) because the 8-day MID scrape tier leaves
+  no next-day check beyond 168 h. Floors count only that domain, and a domain band with no rows
+  fails. A `development` block (`nav-dev`) may be inspected and must end at least 28 h before any
+  reserved block sharing its schema and source (or start at/after `extend_until`) so tail labels
+  are never truncated. A block never feeds training, selection, calibration or thresholds: every
+  CLI mode and `build_dataset` validate against the canonical reserved blocks, and `--forward` /
+  `--score-forward` refuse reserved overlap unless `--allow-reserved` is passed. `--block-qa NAME`
+  evaluates daily scrape QA, `effective_observed_end` and `labels_complete` without reading fares
+  or labels and without `--allow-reserved`. `--eval-block NAME` builds one block with the training
+  features and labels and stops; it refuses `--block-qa`, `--forward`, `--profile`,
+  `--feature-study`, `--evaluate-test`, `--score-forward`, `--cache-dir`, `--forward-availability`
+  and `--calendar-features`, and always enforces the canonical reserved exclusions even with a
+  custom `--blocks` file. Reserved builds need `--allow-reserved`, a passing QA gate and complete
+  label maturity. A block build reads no row after `effective_observed_end + 28 h`, excludes every
+  other reserved block through `extend_until` and must leave the training splits byte-identical
+  (`test_block_build_leaves_the_training_splits_untouched` guards shared-connection isolation; real
+  5 % split digests are verified separately).
 - The automatic dataset cache lives in `artifacts/.cache/datasets` and is keyed by config, source
   build/manifest identity, strict-chain mode, dataset-code hash and a clean tree. Use
   `--no-dataset-cache` for an independent build; reuse verifies every split, profile and column-role
