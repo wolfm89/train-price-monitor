@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import re
-import resource
 import shutil
 import tempfile
 import time
@@ -22,7 +21,7 @@ import boto3
 import duckdb
 from botocore.config import Config
 
-from tpm_analytics.silver._duck import S3Secret, connect
+from tpm_analytics.silver._duck import S3Secret, connect, peak_rss_mib
 from tpm_analytics.silver.build import EmptyCorpusError, run_build
 from tpm_analytics.silver.config import FAILURE_EVENT, QUALITY_EVENT, STAGES, load_config
 from tpm_analytics.silver.manifest import build_id_for, manifest_key, utc_now
@@ -57,7 +56,7 @@ LOGGER = logging.getLogger(__name__)
 # Leave enough time to upload a 1.5 GB build and move the pointer.
 _CONFIG = load_config()
 PUBLISH_RESERVE_SECONDS = _CONFIG.lambda_.publish_reserve_seconds
-# The measured full build is ~576 s; do not start one that cannot finish.
+# Bound the build so enough headroom remains for publishing.
 BUILD_BUDGET_SECONDS = _CONFIG.lambda_.build_budget_seconds
 # Report writes and the quality SNS run after the pointer moved; bound them so a stall cannot
 # turn a published build into a timeout, a retry and a false failure page.
@@ -366,7 +365,7 @@ def _run_build(
             tmp_used, tmp_free = 0, 0
 
     duration = round(time.perf_counter() - started, 3)
-    peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    peak_rss_mb = peak_rss_mib()
     LOGGER.info(
         "silver phases build_seconds=%s report_seconds=%s publish_seconds=%s "
         "tmp_used_bytes=%s tmp_free_bytes=%s peak_rss_mb=%s",

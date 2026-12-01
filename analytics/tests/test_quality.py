@@ -458,9 +458,39 @@ def test_duplicate_share_is_enforced(tmp_path: Path, monkeypatch, duck) -> None:
 def test_duplicate_violation_catches_duplicates_across_partitions(
     tmp_path: Path, build, bronze_glob: str, duck
 ) -> None:
-    """Partition-scoped hash-filtered duplicate detection reports exact counts and cleans up temp tables."""
+    """Partition-scoped hash-filtered duplicate detection sums across partitions and ranks globally."""
     built: Built = build()
     target_root = tmp_path / "silver-dup-part"
+    for index, source_file in enumerate(sorted(built.target.glob("departure_year=*/departure_month=*/*.parquet"))):
+        rel = source_file.relative_to(built.target)
+        dest = target_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        table = pq.read_table(source_file)
+        rows = table.to_pylist()
+        if index == 0:
+            # Earlier partition: 1 extra row (n=2)
+            rows.append(dict(rows[0]))
+        else:
+            # Later partition: 3 extra rows (n=4) so global top-3 puts n=4 before n=2
+            rows.extend(dict(rows[0]) for _ in range(3))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), dest)
+
+    report = quality.check(duck, bronze_glob=bronze_glob, silver_glob=str(target_root / "**" / "*.parquet"))
+    dup_violations = [v for v in report.violations if v.check == "duplicate observations"]
+    assert len(dup_violations) == 1
+    assert "4 extra rows" in dup_violations[0].detail
+    # Highest multiplicity (4) appears first in the sample regardless of partition order.
+    assert dup_violations[0].detail.index(", 4)") < dup_violations[0].detail.index(", 2)")
+    temp_tables = {row[0] for row in duck.execute("SHOW TABLES").fetchall()}
+    assert "_dup_check_hashes" not in temp_tables
+
+
+def test_departure_date_mismatch_against_departure_planned_is_rejected(
+    tmp_path: Path, build, bronze_glob: str, duck
+) -> None:
+    """A row whose departure_date disagrees with Berlin(departure_planned) fails ROW_CHECKS."""
+    built: Built = build()
+    target_root = tmp_path / "silver-dep-mismatch"
     for source_file in built.target.glob("departure_year=*/departure_month=*/*.parquet"):
         rel = source_file.relative_to(built.target)
         dest = target_root / rel
@@ -468,12 +498,8 @@ def test_duplicate_violation_catches_duplicates_across_partitions(
         table = pq.read_table(source_file)
         rows = table.to_pylist()
         if "departure_month=11" in str(rel):
-            rows.append(dict(rows[0]))
+            rows[0]["departure_date"] = rows[0]["departure_date"].replace(day=1)
         pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), dest)
 
     report = quality.check(duck, bronze_glob=bronze_glob, silver_glob=str(target_root / "**" / "*.parquet"))
-    dup_violations = [v for v in report.violations if v.check == "duplicate observations"]
-    assert len(dup_violations) == 1
-    assert "1 extra rows" in dup_violations[0].detail
-    temp_tables = {row[0] for row in duck.execute("SHOW TABLES").fetchall()}
-    assert "_dup_check_hashes" not in temp_tables
+    assert "departure_date does not match departure_planned" in names(list(report.violations))
