@@ -453,3 +453,27 @@ def test_duplicate_share_is_enforced(tmp_path: Path, monkeypatch, duck) -> None:
     write_bronze(root / "day=01", [bronze_row(), bronze_row()], schema_version=2)
     with pytest.raises(quality.QualityError, match="too many duplicates removed"):
         run_build(str(root / "**" / "*.parquet"), tmp_path / "silver-too-many-duplicates")
+
+
+def test_duplicate_violation_catches_duplicates_across_partitions(
+    tmp_path: Path, build, bronze_glob: str, duck
+) -> None:
+    """Partition-scoped hash-filtered duplicate detection reports exact counts and cleans up temp tables."""
+    built: Built = build()
+    target_root = tmp_path / "silver-dup-part"
+    for source_file in built.target.glob("departure_year=*/departure_month=*/*.parquet"):
+        rel = source_file.relative_to(built.target)
+        dest = target_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        table = pq.read_table(source_file)
+        rows = table.to_pylist()
+        if "departure_month=11" in str(rel):
+            rows.append(dict(rows[0]))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), dest)
+
+    report = quality.check(duck, bronze_glob=bronze_glob, silver_glob=str(target_root / "**" / "*.parquet"))
+    dup_violations = [v for v in report.violations if v.check == "duplicate observations"]
+    assert len(dup_violations) == 1
+    assert "1 extra rows" in dup_violations[0].detail
+    temp_tables = {row[0] for row in duck.execute("SHOW TABLES").fetchall()}
+    assert "_dup_check_hashes" not in temp_tables

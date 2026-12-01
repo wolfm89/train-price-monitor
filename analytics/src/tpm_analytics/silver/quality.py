@@ -234,20 +234,60 @@ def _row_violations(connection: duckdb.DuckDBPyConnection, silver: str) -> tuple
     return violations, int(row[-1])
 
 
+def _partition_predicate(year: int | None, month: int | None) -> str:
+    """Build a hive-prunable WHERE predicate for one ``(departure_year, departure_month)`` slice."""
+    year_clause = "departure_year IS NULL" if year is None else f"departure_year = {int(year)}"
+    month_clause = "departure_month IS NULL" if month is None else f"departure_month = {int(month)}"
+    return f"{year_clause} AND {month_clause}"
+
+
 def _duplicate_violation(connection: duckdb.DuckDBPyConnection, silver: str) -> list[Violation]:
-    """Duplicate violation."""
-    duplicates = scalar(
-        connection,
-        "SELECT coalesce(sum(n - 1), 0) FROM ("
-        f"SELECT count(*) AS n FROM {silver} GROUP BY {DUPLICATE_KEY} HAVING count(*) > 1)",
-    )
+    """Check for duplicate ``DEDUPE_KEY`` rows one partition at a time with a 2-phase hash filter.
+
+    ``departure_planned`` is in ``DEDUPE_KEY`` and ``_row_violations`` verifies that
+    ``(departure_year, departure_month)`` matches ``departure_planned``, so identical keys cannot
+    cross partitions. Bounding each aggregate to one partition keeps peak RAM and temp spill small
+    as the corpus grows while still verifying exact 8-column equality whenever a hash repeats.
+    """
+    partitions = connection.execute(
+        f"SELECT DISTINCT departure_year, departure_month FROM {silver} ORDER BY 1 NULLS FIRST, 2 NULLS FIRST"
+    ).fetchall()
+    duplicates = 0
+    samples: list[tuple[object, ...]] = []
+    try:
+        for year, month in partitions:
+            where_clause = _partition_predicate(year, month)
+            connection.execute(
+                "CREATE OR REPLACE TEMP TABLE _dup_check_hashes AS "
+                f"SELECT hash({DUPLICATE_KEY}) AS key_hash FROM {silver} "
+                f"WHERE {where_clause} GROUP BY 1 HAVING count(*) > 1"
+            )
+            if scalar(connection, "SELECT count(*) FROM _dup_check_hashes") == 0:
+                continue
+            part_dups = scalar(
+                connection,
+                "SELECT coalesce(sum(n - 1), 0) FROM ("
+                f"SELECT count(*) AS n FROM {silver} "
+                f"SEMI JOIN _dup_check_hashes d ON hash({DUPLICATE_KEY}) = d.key_hash "
+                f"WHERE {where_clause} GROUP BY {DUPLICATE_KEY} HAVING count(*) > 1)",
+            )
+            if part_dups == 0:
+                continue
+            duplicates += part_dups
+            if len(samples) < 3:
+                samples.extend(
+                    connection.execute(
+                        f"SELECT {DUPLICATE_KEY}, count(*) AS n FROM {silver} "
+                        f"SEMI JOIN _dup_check_hashes d ON hash({DUPLICATE_KEY}) = d.key_hash "
+                        f"WHERE {where_clause} GROUP BY {DUPLICATE_KEY} HAVING count(*) > 1 "
+                        f"ORDER BY n DESC LIMIT {3 - len(samples)}"
+                    ).fetchall()
+                )
+    finally:
+        connection.execute("DROP TABLE IF EXISTS _dup_check_hashes")
     if duplicates == 0:
         return []
-    sample = connection.execute(
-        f"SELECT {DUPLICATE_KEY}, count(*) AS n FROM {silver} "
-        f"GROUP BY {DUPLICATE_KEY} HAVING count(*) > 1 ORDER BY n DESC LIMIT 3"
-    ).fetchall()
-    return [Violation("duplicate observations", f"{duplicates} extra rows; sample {sample[:3]}")]
+    return [Violation("duplicate observations", f"{duplicates} extra rows; sample {samples[:3]}")]
 
 
 def check(

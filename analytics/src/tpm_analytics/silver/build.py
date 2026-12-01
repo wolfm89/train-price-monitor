@@ -11,11 +11,13 @@ same path is possible as long as no earlier build succeeded there.
 import argparse
 import json
 import logging
+import resource
 import shutil
 import sys
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -87,8 +89,11 @@ def render_sql(
     bronze_source_sql: str,
     stations_path: Path,
     target: Path,
+    dedupe_keys_sql: str | None = None,
 ) -> str:
     """Substitute the placeholders in ``silver.sql``."""
+    dedupe_key = ", ".join(constants.DEDUPE_KEY)
+    default_dedupe_keys = f"SELECT hash({dedupe_key}) AS key_hash FROM normalised GROUP BY ALL HAVING count(*) > 1"
     replacements = {
         "{{BRONZE_SOURCE}}": bronze_source_sql,
         "{{STATIONS_PATH}}": sql_string(stations_path.as_posix()),
@@ -99,12 +104,75 @@ def render_sql(
         "{{DENSE_ERA_CUTOFF}}": constants.DENSE_ERA_CUTOFF,
         "{{OBSERVATION_ERA_CUTOFF}}": constants.OBSERVATION_ERA_CUTOFF,
         "{{QUARANTINE_PREDICATE}}": constants.QUARANTINE_PREDICATE,
-        "{{DEDUPE_KEY}}": ", ".join(constants.DEDUPE_KEY),
+        "{{DEDUPE_KEY}}": dedupe_key,
+        "{{DEDUPE_KEYS_SOURCE}}": dedupe_keys_sql or default_dedupe_keys,
     }
     sql = sql_path.read_text(encoding="utf-8")
     for placeholder, value in replacements.items():
         sql = sql.replace(placeholder, value)
     return sql
+
+
+def _build_dedupe_keys(
+    connection: duckdb.DuckDBPyConnection,
+    valid_source_sql: str,
+    observed_months: Sequence[datetime],
+    *,
+    has_null_observed: bool,
+    count_exact: bool,
+) -> int:
+    """Materialise ``_silver_dedupe_keys`` one observed month at a time and count exact duplicates.
+
+    ``observed_at`` is part of ``DEDUPE_KEY``, so identical rows always fall in the same calendar
+    month. Scanning one month at a time bounds peak RAM to a single month (zero spill) instead of
+    building a corpus-wide 100M+ row hash aggregate, and row-group pruning keeps each file read
+    to the month(s) it actually overlaps.
+    """
+    key_exprs = [
+        "COALESCE(NULLIF(train_numbers, ''), train_number)" if name == "train_numbers" else name
+        for name in constants.DEDUPE_KEY
+    ]
+    key_hash_sql = f"hash({', '.join(key_exprs)})"
+    key_select_sql = ", ".join(
+        "COALESCE(NULLIF(train_numbers, ''), train_number) AS train_numbers" if name == "train_numbers" else name
+        for name in constants.DEDUPE_KEY
+    )
+
+    slices = [
+        f"observed_at >= TIMESTAMP '{month.isoformat(sep=' ')}' "
+        f"AND observed_at < TIMESTAMP '{month.isoformat(sep=' ')}' + INTERVAL 1 MONTH"
+        for month in observed_months
+    ]
+    if has_null_observed:
+        slices.append("observed_at IS NULL")
+
+    connection.execute("CREATE OR REPLACE TEMP TABLE _silver_dedupe_keys_raw (key_hash UBIGINT)")
+    expected_duplicates = 0
+    try:
+        for where_clause in slices:
+            connection.execute(
+                "CREATE OR REPLACE TEMP TABLE _month_dup_hashes AS "
+                f"SELECT {key_hash_sql} AS key_hash FROM {valid_source_sql} "
+                f"WHERE {where_clause} GROUP BY 1 HAVING count(*) > 1"
+            )
+            if scalar(connection, "SELECT count(*) FROM _month_dup_hashes") == 0:
+                continue
+            connection.execute("INSERT INTO _silver_dedupe_keys_raw SELECT key_hash FROM _month_dup_hashes")
+            if count_exact:
+                expected_duplicates += scalar(
+                    connection,
+                    "SELECT coalesce(sum(n - 1), 0) FROM ("
+                    f"SELECT {key_select_sql}, count(*) AS n FROM {valid_source_sql} s "
+                    f"SEMI JOIN _month_dup_hashes d ON {key_hash_sql} = d.key_hash "
+                    f"WHERE {where_clause} GROUP BY ALL HAVING count(*) > 1)",
+                )
+        connection.execute(
+            "CREATE OR REPLACE TEMP TABLE _silver_dedupe_keys AS SELECT DISTINCT key_hash FROM _silver_dedupe_keys_raw"
+        )
+    finally:
+        connection.execute("DROP TABLE IF EXISTS _month_dup_hashes")
+        connection.execute("DROP TABLE IF EXISTS _silver_dedupe_keys_raw")
+    return expected_duplicates
 
 
 def parse_copy_stats(
@@ -173,19 +241,35 @@ def run_build(
             secret=s3,
         )
         source_sql = bronze_source(connection, source)
-        # One scan: count(*) is metadata-only, but the filtered count reads the duration and
-        # timetable columns, so splitting the two would scan the corpus twice.
+        scan_started = time.perf_counter()
+        # One scan: count(*), quarantine count and the distinct observed months for month-by-month
+        # deduplication, so we never run a corpus-wide 100M+ row hash aggregate.
         counts = connection.execute(
-            "SELECT count(*), count(*) FILTER (WHERE "
-            f"COALESCE({constants.QUARANTINE_PREDICATE}, FALSE)) FROM {source_sql}"
+            "SELECT "
+            "count(*), "
+            f"count(*) FILTER (WHERE COALESCE({constants.QUARANTINE_PREDICATE}, FALSE)), "
+            "list(DISTINCT date_trunc('month', observed_at) ORDER BY date_trunc('month', observed_at)) "
+            f"FILTER (WHERE NOT COALESCE({constants.QUARANTINE_PREDICATE}, FALSE) AND observed_at IS NOT NULL), "
+            "coalesce(bool_or(observed_at IS NULL) "
+            f"FILTER (WHERE NOT COALESCE({constants.QUARANTINE_PREDICATE}, FALSE)), FALSE) "
+            f"FROM {source_sql}"
         ).fetchone()
         if counts is None:
             raise RuntimeError("source count returned no row")
         rows_in, quarantined_rows = int(counts[0]), int(counts[1])
+        observed_months = tuple(counts[2] or ())
+        has_null_observed = bool(counts[3])
+        scan_seconds = round(time.perf_counter() - scan_started, 3)
         if rows_in == 0:
             raise EmptyCorpusError(f"source {source!r} matched no rows")
         valid_rows_in = rows_in - quarantined_rows
-        LOGGER.info("build scan rows_in=%s quarantined=%s", rows_in, quarantined_rows)
+        LOGGER.info(
+            "build scan rows_in=%s quarantined=%s months=%s scan_seconds=%s",
+            rows_in,
+            quarantined_rows,
+            len(observed_months),
+            scan_seconds,
+        )
         if valid_rows_in == 0:
             raise quality.QualityError(
                 [
@@ -198,16 +282,31 @@ def run_build(
         if verify and (violation := quality.quarantine_violation(quarantined_rows)) is not None:
             raise quality.QualityError([violation])
         valid_source_sql = f"(SELECT * FROM {source_sql} WHERE NOT COALESCE({constants.QUARANTINE_PREDICATE}, FALSE))"
-        result = connection.execute(
-            render_sql(
-                sql_path,
-                bronze_source_sql=source_sql,
-                stations_path=stations_path,
-                target=partial,
-            )
+        dedupe_started = time.perf_counter()
+        expected_duplicates = _build_dedupe_keys(
+            connection,
+            valid_source_sql,
+            observed_months,
+            has_null_observed=has_null_observed,
+            count_exact=verify,
         )
-        column_names = [column[0] for column in (result.description or [])]
-        written = result.fetchall()
+        dedupe_seconds = round(time.perf_counter() - dedupe_started, 3)
+        copy_started = time.perf_counter()
+        try:
+            result = connection.execute(
+                render_sql(
+                    sql_path,
+                    bronze_source_sql=source_sql,
+                    stations_path=stations_path,
+                    target=partial,
+                    dedupe_keys_sql="SELECT key_hash FROM _silver_dedupe_keys",
+                )
+            )
+            column_names = [column[0] for column in (result.description or [])]
+            written = result.fetchall()
+        finally:
+            connection.execute("DROP TABLE IF EXISTS _silver_dedupe_keys")
+        copy_seconds = round(time.perf_counter() - copy_started, 3)
         rows_out, partitions = parse_copy_stats(column_names, written)
         if rows_out > valid_rows_in:
             raise quality.QualityError(
@@ -230,32 +329,17 @@ def run_build(
                     )
                 ]
             )
-        if verify and duplicates_removed:
-            # Removed rows must be duplicates, not silently dropped unique observations. The key
-            # has to be normalised exactly like the transform's, or a v1 corpus with a NULL
-            # train_numbers would look coarser here than in the dedupe.
-            key_sql = ", ".join(
-                "COALESCE(NULLIF(train_numbers, ''), train_number) AS train_numbers"
-                if name == "train_numbers"
-                else name
-                for name in constants.DEDUPE_KEY
+        if verify and expected_duplicates != duplicates_removed:
+            raise quality.QualityError(
+                [
+                    quality.Violation(
+                        "removed rows != duplicate rows",
+                        f"{duplicates_removed} removed, {expected_duplicates} duplicates in bronze",
+                    )
+                ]
             )
-            expected_duplicates = scalar(
-                connection,
-                "SELECT coalesce(sum(n - 1), 0) FROM ("
-                f"SELECT {key_sql}, count(*) AS n FROM {valid_source_sql} "
-                "GROUP BY ALL HAVING count(*) > 1)",
-            )
-            if expected_duplicates != duplicates_removed:
-                raise quality.QualityError(
-                    [
-                        quality.Violation(
-                            "removed rows != duplicate rows",
-                            f"{duplicates_removed} removed, {expected_duplicates} duplicates in bronze",
-                        )
-                    ]
-                )
         if verify:
+            quality_started = time.perf_counter()
             report = quality.check(
                 connection,
                 bronze_glob=source,
@@ -264,6 +348,7 @@ def run_build(
                 expected_rows=rows_out,
                 quarantined_rows=quarantined_rows,
             )
+            quality_seconds = round(time.perf_counter() - quality_started, 3)
             violations = list(report.violations)
             if report.rows != rows_out:
                 violations.append(quality.Violation("writer count != gate count", f"{rows_out} != {report.rows}"))
@@ -271,12 +356,18 @@ def run_build(
             if on_disk != partitions:
                 violations.append(quality.Violation("partition count != directories", f"{partitions} != {on_disk}"))
             quality.raise_for_violations(violations)
+            peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
             LOGGER.info(
-                "build verified rows_out=%s duplicates_removed=%s quarantined_rows=%s partitions=%s",
+                "build verified rows_out=%s duplicates_removed=%s quarantined_rows=%s partitions=%s "
+                "dedupe_seconds=%s copy_seconds=%s quality_seconds=%s peak_rss_mb=%s",
                 rows_out,
                 duplicates_removed,
                 quarantined_rows,
                 partitions,
+                dedupe_seconds,
+                copy_seconds,
+                quality_seconds,
+                peak_rss_mb,
             )
         # Close the engine before touching the directory tree: Windows keeps a handle on open files.
         connection.close()

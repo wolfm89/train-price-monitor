@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import resource
 import shutil
 import tempfile
 import time
@@ -365,13 +366,16 @@ def _run_build(
             tmp_used, tmp_free = 0, 0
 
     duration = round(time.perf_counter() - started, 3)
+    peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
     LOGGER.info(
-        "silver phases build_seconds=%s report_seconds=%s publish_seconds=%s tmp_used_bytes=%s tmp_free_bytes=%s",
+        "silver phases build_seconds=%s report_seconds=%s publish_seconds=%s "
+        "tmp_used_bytes=%s tmp_free_bytes=%s peak_rss_mb=%s",
         build_seconds,
         report_seconds,
         publish_seconds,
         tmp_used,
         tmp_free,
+        peak_rss_mb,
     )
     LOGGER.info(
         "silver build finished build_id=%s rows_in=%s rows_out=%s duplicates_removed=%s "
