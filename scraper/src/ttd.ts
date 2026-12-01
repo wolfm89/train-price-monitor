@@ -63,10 +63,33 @@ export function departureReferenceMs(departureDate: string): number {
   return departure;
 }
 
+const BERLIN_DATE = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Berlin',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/** The Europe/Berlin calendar date at `now` as `YYYY-MM-DD`; targets carry DB's local date. */
+export function berlinDate(now: Date): string {
+  return BERLIN_DATE.format(now);
+}
+
+/**
+ * True once the departure day has started in Berlin. DB's day best-price endpoint
+ * returns no journeys for the current day (no same-day row exists in the corpus), so
+ * a target on or after its departure day only consumes poller capacity.
+ */
+export function departureDayStarted(departureDate: string, now: Date): boolean {
+  return departureDate <= berlinDate(now);
+}
+
 /**
  * Scheduling bounds for a departure date.
- * `nearEntry` is the first instant that counts as NEAR; `hardStop` is the last
- * instant at which a scrape still returns prices.
+ * `nearEntry` is the first instant that counts as NEAR; `hardStop` is the latest
+ * scheduled slot. Slots on the departure day itself return no journeys: the poller
+ * deletes the target there (see `departureDayStarted`), so the last data comes from
+ * the scrape before it.
  */
 export function scheduleBounds(departureDate: string): { nearEntry: Date; hardStop: Date } {
   const departure = departureReferenceMs(departureDate);

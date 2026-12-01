@@ -35,7 +35,8 @@ scraper only writes `prices/`.
 - Runs every 15 minutes with a batch of 20 targets (40 DB calls).
 - Queries the DynamoDB GSI (`ByDue`) once per tier in priority order (NEAR, MID, FAR), up to 20
   targets (plus 8 expired-scan slack), so near departures are served first when capacity is short.
-- Deletes targets whose departure day has passed instead of scraping them.
+- Deletes targets whose departure day has started (Europe/Berlin) instead of scraping them: DB
+  returns no journeys for the current day.
 - Makes two API calls per target to the DB Vendo bestprice endpoint (1st and 2nd class).
 - Extracts journey data (price, duration, transfers, load factor) and writes Parquet to S3.
   Journeys whose planned duration is not between 1 and 3,000 minutes are skipped, so a malformed
