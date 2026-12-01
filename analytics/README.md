@@ -485,6 +485,13 @@ all-route build exceeds the host memory ceiling; a later sample-scale run raises
 `--score-forward PATH` fits the 14 September forward fold, scores that Parquet and writes
 `forward_predictions.parquet` plus `forward_smoke.json`; it computes no labels or metrics.
 
+Evaluation blocks are pre-registered in `config/eval-blocks.json`. `v1-forward` holds the
+October–November v1 departures, observed from the 14 September forward cutoff; `nav-dev` is the
+`dbnav` development window (2026-11-23 16:29 → 12-02); `nav-1202` is the reserved `dbnav` block
+(snapshots observed 2026-12-02 → 12-21 UTC, extendable to 12-31 by a day-level coverage gate). The
+frozen v1 model is scored on the reserved blocks once, in the final evaluation; until then their
+labels are not read.
+
 `--feature-study` is the reproducible feature-family study. It builds one dataset with every
 candidate column (`calendar.feature_set = full` plus the analog-departure columns), fits the frozen
 HGB + temperature recipe on the development folds only and refuses `--evaluate-test`. It requires

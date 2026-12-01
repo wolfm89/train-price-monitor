@@ -204,6 +204,12 @@ v2-only and mixed-schema input.
   `check_lag_h`) and no label or check-fare columns. The smoke build uses a 5 % route-day sample
   (`protocol.forward.sample_rate`) because the all-route build exceeds the memory ceiling.
   `--score-forward PATH` smoke-scores it with the 14 September refit; no labels or metrics.
+- **Evaluation blocks** are pre-registered in `config/eval-blocks.json` (`training/blocks.py`),
+  separate from `training.json` so a block never changes the training config hash. A `reserved`
+  block (`v1-forward`, `nav-1202`) must not be edited after registration, and nobody reads its
+  labels, prevalence or model scores before the scored 7b run; `test_registered_blocks_are_pinned`
+  makes any edit visible in review. A `development` block (`nav-dev`) may be inspected. A block
+  never feeds training, selection, calibration or thresholds.
 - The automatic dataset cache lives in `artifacts/.cache/datasets` and is keyed by config, source
   build/manifest identity, strict-chain mode, dataset-code hash and a clean tree. Use
   `--no-dataset-cache` for an independent build; reuse verifies every split, profile and column-role

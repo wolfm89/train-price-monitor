@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "blocks": [
+    {
+      "name": "v1-forward",
+      "role": "reserved",
+      "registered_at": "2026-12-01",
+      "purpose": "P1: the frozen v1 model on later v1 departures (time generalisation)",
+      "model_fold": "forward-0914",
+      "schema_version": 1,
+      "source_profile": "dbweb",
+      "observed_start": "2026-09-14T00:00:00Z",
+      "observed_end": "2026-11-13T18:15:49Z",
+      "departure_start": "2026-10-01",
+      "departure_end": "2026-11-12"
+    },
+    {
+      "name": "nav-dev",
+      "role": "development",
+      "registered_at": "2026-12-01",
+      "purpose": "Development window for the dbnav source; free to inspect, includes the 11-28..12-01 poller regression",
+      "model_fold": "forward-0914",
+      "schema_version": 2,
+      "source_profile": "dbnav",
+      "observed_start": "2026-11-23T16:29:00Z",
+      "observed_end": "2026-12-02T00:00:00Z"
+    },
+    {
+      "name": "nav-1202",
+      "role": "reserved",
+      "registered_at": "2026-12-01",
+      "purpose": "P2: the frozen v1 model on production inputs (schema v2, dbnav source)",
+      "model_fold": "forward-0914",
+      "schema_version": 2,
+      "source_profile": "dbnav",
+      "observed_start": "2026-12-02T00:00:00Z",
+      "observed_end": "2026-12-21T00:00:00Z",
+      "qa": {
+        "min_target_scrapes_per_day": 1400,
+        "max_outage_hours": 2,
+        "min_passing_days": 14,
+        "extend_until": "2026-12-31T00:00:00Z"
+      },
+      "min_eligible_snapshots": 100000,
+      "min_departure_dates_per_band": 10
+    }
+  ]
+}
