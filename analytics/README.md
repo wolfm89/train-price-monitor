@@ -485,54 +485,34 @@ all-route build exceeds the host memory ceiling; a later sample-scale run raises
 `--score-forward PATH` fits the 14 September forward fold, scores that Parquet and writes
 `forward_predictions.parquet` plus `forward_smoke.json`; it computes no labels or metrics.
 
-Evaluation blocks are pre-registered in `config/eval-blocks.json`. `v1-forward` holds the
-October–November v1 departures, observed from the 14 September forward cutoff; `nav-dev` is the
-`dbnav` development window (2026-11-23 16:29 → 11-30 20:00 UTC, ending 28 h before `nav-1202`
-starts so its tail labels stay clean); `nav-1202` is the reserved `dbnav` block (snapshots
-observed 2026-12-02 → 12-21 UTC, extendable to 12-31 by the day-level coverage gate). The
-frozen v1 model is scored on the reserved blocks once, in the final evaluation; until then their
-labels are not read. Both reserved blocks are scored on 24–168 h (`max_hours_to_departure`, the
-protocol's forward and sparse-era domain): since 5 September the scraper re-scrapes 7–30 d targets
-every 8 days, so a snapshot beyond 168 h has no next-day check (`14-30d` is never labelled). The
-size floors count eligible snapshots inside that domain, and every band that starts in it must
-reach the per-band floor. A correction made before a block's outcomes are read is logged in its
-`amendments` list (date, fields, reason); 2026-12-01 added the 168 h domain to both reserved blocks
-before the `nav-1202` window opened.
+Evaluation blocks are pre-registered in `config/eval-blocks.json`, separate from `training.json`
+so they never affect training hashes or caches:
 
-`--block-qa NAME` checks a block's daily scrape coverage, window extension and maturity status
-without reading any fare or label and without `--allow-reserved`, writing `block_qa.json` (with
-`ready_to_build`). The daily QA metric is distinct silver `(route_id, departure_date, observed_at)`
-per UTC day with `observed_at < departure_planned`; every calendar day in
-`[observed_start, extend_until)` is emitted, gaps are measured continuously across midnight so
-cross-midnight outages are never halved, and each failing covered day extends
-`effective_observed_end` by one day up to `extend_until` until `passing_days` reaches the nominal
-day count (uncovered future days never trigger speculative extensions).
+- **`v1-forward`** (reserved): Oct–Nov v1 departures observed from `2026-09-14`, scored on 24–168 h.
+- **`nav-dev`** (development): `dbnav` snapshots `2026-11-23 16:29 → 11-30 20:00 UTC` (28 h before
+  `nav-1202` opens, free to inspect).
+- **`nav-1202`** (reserved): `dbnav` snapshots `2026-12-02 → 12-21 UTC` (extendable to `12-31` by
+  the day-level QA gate), scored on 24–168 h because the 8-day MID scrape tier leaves no next-day
+  check beyond 168 h.
 
-`--eval-block NAME` builds one registered block and stops; it never trains and never writes the
-training splits:
+Check daily scrape QA and maturity without reading outcomes (`block_qa.json`, `ready_to_build`):
+
+```bash
+mise run //analytics:train -- --source .data/silver/<build> --block-qa nav-1202 --out artifacts/qa-nav-1202
+```
+
+Build one labelled block with the training features and chains (`eval_block/<name>.parquet`,
+`eval_block_column_roles.json`, `eval_block_manifest.json`) and stop:
 
 ```bash
 mise run //analytics:train -- --source .data/silver/<build> --eval-block nav-dev --out artifacts/nav-dev
 ```
 
-The block uses the training feature spec, chains and next-day labels. History is every earlier
-row of the block's departures in any source era (v1 rows feed a v2 snapshot's history when the
-itinerary key matches); only the block's own population (window through `effective_observed_end`,
-schema, source, departures) becomes snapshots, with `split` set to the block name. Rows after
-`effective_observed_end` plus the 28 h check window are never read, and the snapshot population
-(through `extend_until`) of every other reserved block — always including the canonical registry —
-is excluded, so a development build cannot see reserved fares. Rows of another schema or source
-inside the snapshot or check-target windows fail the build. Reserved builds require
-`--allow-reserved`, a passing QA gate (when registered) and complete label maturity
-(`labels_complete`). Training, `--forward` and `--score-forward` also check the canonical
-registry and refuse any overlap with a reserved block (`--forward` and `--score-forward` require
-`--allow-reserved`). Output: `eval_block/<name>.parquet`, `eval_block_column_roles.json`
-(`schema_version`, `source_profile`, `source_era`, `history_crosses_source` and
-`history_first_era` are audit columns) and `eval_block_manifest.json` with counts by TTD band,
-per-day target-scrapes and scrape gaps, QA verdict, maturity status, registered floors (with the
-evaluation domain they count), dataset-code/lockfile/calendar provenance and a content digest.
-Development blocks also record the censoring table and the listing-fallback share; reserved blocks
-withhold every outcome statistic. `--block-sample-rate` samples route-days (default 1.0).
+History may cross earlier eras; snapshots come only from the block's window, schema and source.
+Every other reserved block (through `extend_until`) is excluded, and rows past
+`effective_observed_end + 28 h` are never read. Reserved builds require `--allow-reserved`, a
+passing QA gate and mature labels, and withhold outcome statistics from the manifest.
+`--block-sample-rate` samples route-days (default 1.0).
 
 `--feature-study` is the reproducible feature-family study. It builds one dataset with every
 candidate column (`calendar.feature_set = full` plus the analog-departure columns), fits the frozen
