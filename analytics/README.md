@@ -488,9 +488,15 @@ all-route build exceeds the host memory ceiling; a later sample-scale run raises
 Evaluation blocks are pre-registered in `config/eval-blocks.json`. `v1-forward` holds the
 October–November v1 departures, observed from the 14 September forward cutoff; `nav-dev` is the
 `dbnav` development window (2026-11-23 16:29 → 12-02); `nav-1202` is the reserved `dbnav` block
-(snapshots observed 2026-12-02 → 12-21 UTC, extendable to 12-31 by a day-level coverage gate). The
-frozen v1 model is scored on the reserved blocks once, in the final evaluation; until then their
-labels are not read.
+(snapshots observed 2026-12-02 → 12-21 UTC; a day-level coverage gate that may extend it to 12-31
+is registered but not yet implemented). The frozen v1 model is scored on the reserved blocks once,
+in the final evaluation; until then their labels are not read. Both reserved blocks are scored on
+24–168 h (`max_hours_to_departure`, the protocol's forward and sparse-era domain): since 5 September
+the scraper re-scrapes 7–30 d targets every 8 days, so a snapshot beyond 168 h has no next-day
+check. The size floors count eligible snapshots inside that domain, and every band that starts in
+it must reach the per-band floor. A correction made before a block's outcomes are read is logged
+in its `amendments` list (date, fields, reason); 2026-12-01 added the 168 h domain to both reserved
+blocks before the `nav-1202` window opened.
 
 `--eval-block NAME` builds one registered block and stops; it never trains and never writes the
 training splits:
@@ -508,7 +514,7 @@ excluded, so a development build cannot see reserved fares. Rows of another sche
 the window fail the build. Output: `eval_block/<name>.parquet`, `eval_block_column_roles.json`
 (`schema_version`, `source_profile`, `source_era` and `history_crosses_source` are audit columns)
 and `eval_block_manifest.json` with counts by TTD band, per-day target-scrapes and scrape gaps, the
-registered floors and a content digest. Development blocks also record the censoring table and the
+registered floors (with the evaluation domain they count) and a content digest. Development blocks also record the censoring table and the
 listing-fallback share; reserved blocks withhold every outcome statistic. Building a reserved block
 needs `--allow-reserved` and belongs to the scored final run. `--block-sample-rate` samples
 route-days (default 1.0).

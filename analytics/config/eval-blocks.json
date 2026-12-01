@@ -12,7 +12,15 @@
       "observed_start": "2026-09-14T00:00:00Z",
       "observed_end": "2026-11-13T18:15:49Z",
       "departure_start": "2026-10-01",
-      "departure_end": "2026-11-12"
+      "departure_end": "2026-11-12",
+      "max_hours_to_departure": 168,
+      "amendments": [
+        {
+          "amended_at": "2026-12-01",
+          "fields": ["max_hours_to_departure"],
+          "reason": "Outcome-free correction; no v1-forward label or prevalence has been read. Since bff3281 (2026-09-05) the scraper re-scrapes 7-30 d targets every 8 d +/- 1 d, so a snapshot beyond 168 h has no 20-28 h check: in this block's scrape grid 0.0 % of 14-30d and 1.3 % of 7-14d scrape points have a follow-up 20-28 h later (scrape times only). P1 is scored on the protocol's forward and sparse-era domain, 24-168 h."
+        }
+      ]
     },
     {
       "name": "nav-dev",
@@ -42,7 +50,15 @@
         "extend_until": "2026-12-31T00:00:00Z"
       },
       "min_eligible_snapshots": 100000,
-      "min_departure_dates_per_band": 10
+      "min_departure_dates_per_band": 10,
+      "max_hours_to_departure": 168,
+      "amendments": [
+        {
+          "amended_at": "2026-12-01",
+          "fields": ["max_hours_to_departure"],
+          "reason": "Outcome-free correction before the observation window opened (2026-12-02 00:00 UTC). Since bff3281 (2026-09-05) the scraper re-scrapes 7-30 d targets every 8 d +/- 1 d, so a snapshot beyond 168 h has no 20-28 h check: the development block nav-dev has 0 eligible 14-30d rows, and the per-band floor could never pass. P2 is scored on the protocol's forward and sparse-era domain, 24-168 h; both floors count eligible snapshots inside it only."
+        }
+      ]
     }
   ]
 }

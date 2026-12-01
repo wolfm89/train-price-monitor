@@ -208,7 +208,11 @@ v2-only and mixed-schema input.
   separate from `training.json` so a block never changes the training config hash. A `reserved`
   block (`v1-forward`, `nav-1202`) must not be edited after registration, and nobody reads its
   labels, prevalence or model scores before the scored 7b run; `test_registered_blocks_are_pinned`
-  makes any edit visible in review. A `development` block (`nav-dev`) may be inspected. A block
+  makes any edit visible in review. An outcome-free correction made before a reserved block's
+  outcomes are read goes into its `amendments` list (date, fields, reason) and the pin test; the
+  2026-12-01 amendment limits both reserved blocks to 24–168 h (`max_hours_to_departure`) because
+  the 8-day MID scrape tier leaves no next-day check beyond 168 h. Floors count only that domain,
+  and a domain band with no rows fails. A `development` block (`nav-dev`) may be inspected. A block
   never feeds training, selection, calibration or thresholds. `--eval-block NAME` builds one block
   with the training features and labels and stops; it refuses `--forward`, `--profile`,
   `--feature-study`, `--evaluate-test`, `--score-forward` and `--cache-dir`, and a reserved block

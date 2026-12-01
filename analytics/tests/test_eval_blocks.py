@@ -203,8 +203,50 @@ def test_reserved_block_manifest_withholds_outcomes(tmp_path: Path) -> None:
     assert summary["outcomes"] == "withheld: reserved block"
     assert "censoring" not in summary
     assert "listing_fallback" not in summary
-    assert summary["floors"]["eligible"] == {"minimum": 1, "passes": True}
+    assert summary["floors"]["eligible"] == {"minimum": 1, "value": 3, "passes": True}
     assert {"rows", "eligible", "labelled"} <= set(summary)
+
+
+def test_block_floors_count_the_evaluation_domain_only(tmp_path: Path) -> None:
+    far = datetime(2026, 12, 5, 10, 0)
+    rows = [
+        *_nav_rows(),
+        *(
+            _row(
+                observed_at=observed_at,
+                departure=far,
+                route="nav",
+                train="ICE 7",
+                fare=80.0,
+                schema_version=2,
+                source_profile="dbnav",
+                journey_id=f"j-far-{observed_at:%d}",
+            )
+            for observed_at in (SNAPSHOT, CHECK)
+        ),
+    ]
+    block = _block(
+        name="nav-reserved",
+        role="reserved",
+        model_fold="forward-0914",
+        min_eligible_snapshots=4,
+        min_departure_dates_per_band=1,
+        max_hours_to_departure=168,
+    )
+    _, manifest = _build_block(tmp_path, rows, block)
+    summary = manifest["summary"]
+    # The 7-14d snapshot is eligible but outside the 24-168 h evaluation domain.
+    assert summary["eligible"] == 4
+    domain = summary["evaluation_domain"]
+    assert domain["hours_to_departure"] == [24, 168]
+    assert domain["bands"] == ["1-3d", "3-5d", "5-7d"]
+    assert domain["eligible"] == 3
+    assert domain["eligible_departure_dates_per_band"] == {"1-3d": 1, "3-5d": 0, "5-7d": 0}
+    assert summary["floors"]["eligible"] == {"minimum": 4, "value": 3, "passes": False}
+    # A domain band without rows fails the floor instead of passing vacuously.
+    assert summary["floors"]["departure_dates_per_band"] == {"minimum": 1, "passes": False}
+    assert manifest["block"]["max_hours_to_departure"] == 168
+    assert manifest["block"]["amendments"] == []
 
 
 @pytest.mark.parametrize(

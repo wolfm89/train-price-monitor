@@ -2042,6 +2042,10 @@ def _block_definition(block: EvalBlock) -> dict[str, Any]:
             payload[key] = value.isoformat()
     if block.qa is not None:
         payload["qa"] = {**asdict(block.qa), "extend_until": block.qa.extend_until.isoformat()}
+    payload["amendments"] = [
+        {"amended_at": item.amended_at.isoformat(), "fields": list(item.fields), "reason": item.reason}
+        for item in block.amendments
+    ]
     return payload
 
 
@@ -2090,8 +2094,14 @@ def _block_quality(connection: duckdb.DuckDBPyConnection, source_sql: str, block
     return quality
 
 
-def _block_summary(connection: duckdb.DuckDBPyConnection, block: EvalBlock) -> dict[str, Any]:
-    """Counts every block reports; outcome statistics only for development blocks."""
+def _block_summary(
+    connection: duckdb.DuckDBPyConnection, block: EvalBlock, label_hours: tuple[int, int]
+) -> dict[str, Any]:
+    """Counts every block reports; outcome statistics only for development blocks.
+
+    The floors count eligible rows inside the block's evaluation domain only, and every band that
+    starts inside it must reach the per-band floor; a band with no rows fails.
+    """
     totals = connection.execute(
         """
         SELECT
@@ -2139,17 +2149,35 @@ def _block_summary(connection: duckdb.DuckDBPyConnection, block: EvalBlock) -> d
             "SELECT source_profile, source_era, count(*) AS rows FROM sampled GROUP BY 1, 2 ORDER BY 1, 2",
         ),
     }
+    low_hours, high_hours = block.evaluation_hours(*label_hours)
+    domain_bands = block.evaluation_bands(*label_hours)
+    in_domain = f"hours_to_departure >= {low_hours} AND hours_to_departure <= {high_hours}"
+    domain_eligible = _scalar(connection, f"SELECT count(*) FROM sampled WHERE eligible AND {in_domain}")
+    domain_dates = {
+        str(band): int(dates)
+        for band, dates in connection.execute(
+            f"SELECT ttd_band, count(DISTINCT departure_date) FROM sampled WHERE eligible AND {in_domain} GROUP BY 1"
+        ).fetchall()
+    }
+    dates_per_band = {band: domain_dates.get(band, 0) for band in domain_bands}
+    summary["evaluation_domain"] = {
+        "hours_to_departure": [low_hours, high_hours],
+        "bands": list(domain_bands),
+        "eligible": domain_eligible,
+        "eligible_departure_dates_per_band": dates_per_band,
+    }
     floors: dict[str, Any] = {}
     if block.min_eligible_snapshots is not None:
         floors["eligible"] = {
             "minimum": block.min_eligible_snapshots,
-            "passes": summary["eligible"] >= block.min_eligible_snapshots,
+            "value": domain_eligible,
+            "passes": domain_eligible >= block.min_eligible_snapshots,
         }
     if block.min_departure_dates_per_band is not None:
         floors["departure_dates_per_band"] = {
             "minimum": block.min_departure_dates_per_band,
-            "passes": bool(bands)
-            and all(int(item["departure_dates"]) >= block.min_departure_dates_per_band for item in bands),
+            "passes": bool(dates_per_band)
+            and all(dates >= block.min_departure_dates_per_band for dates in dates_per_band.values()),
         }
     summary["floors"] = floors
     if block.role != "development":
@@ -2225,7 +2253,9 @@ def _write_eval_block(
     rows = _scalar(connection, "SELECT count(*) FROM sampled")
     if rows == 0:
         raise DatasetError(f"block {block.name} has no snapshots; check the window and the source build")
-    summary = _block_summary(connection, block)
+    summary = _block_summary(
+        connection, block, (config.label.min_hours_to_departure, config.label.max_hours_to_departure)
+    )
     quality = _block_quality(connection, source_sql, block)
     digest = _content_digest(connection, block.name, columns)
     block_dir = out_dir / "eval_block"

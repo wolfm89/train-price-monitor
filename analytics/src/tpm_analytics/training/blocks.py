@@ -3,7 +3,8 @@
 An evaluation block is a fixed slice of later data that the model never trains, selects or
 calibrates on. A ``reserved`` block is registered before its outcomes are read, and the file is
 committed so the registration carries a timestamp: do not change a reserved block after
-registration. A ``development`` block may be inspected freely.
+registration. A ``development`` block may be inspected freely. A correction that must happen
+before any outcome of the block is read is recorded as an ``amendments`` entry, never silently.
 
 The block file is separate from the training config on purpose: adding or extending a block must
 not change the training config hash, the dataset cache key or the frozen static pin.
@@ -11,12 +12,13 @@ not change the training config hash, the dataset cache key or the frozen static 
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from tpm_analytics.silver.constants import OBSERVATION_ERA_CUTOFF
+from tpm_analytics.training.bands import HEADLINE_BANDS
 from tpm_analytics.training.config import ConfigError, TrainingConfig
 
 DEFAULT_BLOCKS_PATH = Path(__file__).resolve().parents[3] / "config" / "eval-blocks.json"
@@ -33,6 +35,15 @@ class BlockQA:
     max_outage_hours: float
     min_passing_days: int
     extend_until: datetime
+
+
+@dataclass(frozen=True)
+class BlockAmendment:
+    """A recorded correction to a registered block, made before any of its outcomes were read."""
+
+    amended_at: date
+    fields: tuple[str, ...]
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -53,6 +64,17 @@ class EvalBlock:
     qa: BlockQA | None = None
     min_eligible_snapshots: int | None = None
     min_departure_dates_per_band: int | None = None
+    max_hours_to_departure: int | None = None
+    amendments: tuple[BlockAmendment, ...] = ()
+
+    def evaluation_hours(self, label_min_hours: int, label_max_hours: int) -> tuple[int, int]:
+        """The hours-to-departure domain the block is scored and floored on (both ends inclusive)."""
+        return label_min_hours, min(label_max_hours, self.max_hours_to_departure or label_max_hours)
+
+    def evaluation_bands(self, label_min_hours: int, label_max_hours: int) -> tuple[str, ...]:
+        """Headline TTD bands that start inside the evaluation domain."""
+        low, high = self.evaluation_hours(label_min_hours, label_max_hours)
+        return tuple(label for label, start, _ in HEADLINE_BANDS if low <= start < high)
 
     def validate(self) -> None:
         """Validate this block on its own."""
@@ -85,6 +107,14 @@ class EvalBlock:
                 raise ConfigError(f"block {self.name}: qa.max_outage_hours must be positive")
         if self.role == "reserved" and self.model_fold is None:
             raise ConfigError(f"block {self.name}: a reserved block must name the model fold that scores it")
+        known = {item.name for item in fields(EvalBlock)} - {"name", "amendments"}
+        for amendment in self.amendments:
+            if amendment.amended_at < self.registered_at:
+                raise ConfigError(f"block {self.name}: an amendment cannot predate the registration")
+            if not amendment.fields or not set(amendment.fields) <= known:
+                raise ConfigError(f"block {self.name}: amendment fields must name block fields")
+            if not amendment.reason.strip():
+                raise ConfigError(f"block {self.name}: an amendment needs a reason")
 
 
 def _timestamp(raw: dict[str, Any], key: str, block: str) -> datetime:
@@ -152,6 +182,28 @@ def _qa(raw: Any, block: str) -> BlockQA | None:
     )
 
 
+def _amendments(raw: Any, block: str) -> tuple[BlockAmendment, ...]:
+    """Parse the optional amendment log."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"block {block}: amendments must be a list")
+    parsed = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ConfigError(f"block {block}: every amendment must be an object")
+        names = item.get("fields")
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ConfigError(f"block {block}: amendment fields must be a list of strings")
+        amended_at = _optional_date(item, "amended_at", block)
+        if amended_at is None:
+            raise ConfigError(f"block {block}: amendment amended_at is required")
+        parsed.append(
+            BlockAmendment(amended_at=amended_at, fields=tuple(names), reason=str(_string(item, "reason", block)))
+        )
+    return tuple(parsed)
+
+
 def parse_blocks(raw: Any) -> dict[str, EvalBlock]:
     """Parse and validate the block file contents."""
     if not isinstance(raw, dict) or raw.get("version") != 1:
@@ -183,6 +235,8 @@ def parse_blocks(raw: Any) -> dict[str, EvalBlock]:
             qa=_qa(item.get("qa"), name),
             min_eligible_snapshots=_optional_int(item, "min_eligible_snapshots", name),
             min_departure_dates_per_band=_optional_int(item, "min_departure_dates_per_band", name),
+            max_hours_to_departure=_optional_int(item, "max_hours_to_departure", name),
+            amendments=_amendments(item.get("amendments"), name),
         )
         if block.registered_at == date.min:
             raise ConfigError(f"block {name}: registered_at is required")
@@ -213,3 +267,11 @@ def validate_against(blocks: dict[str, EvalBlock], config: TrainingConfig) -> No
             raise ConfigError(f"block {block.name}: model_fold {block.model_fold!r} is not a protocol fold")
         if block.schema_version == 1 and (block.departure_start is None or block.departure_start <= test_end):
             raise ConfigError(f"block {block.name}: a schema-1 block must start after the training test_end")
+        label = config.label
+        if block.max_hours_to_departure is not None and not (
+            label.min_hours_to_departure < block.max_hours_to_departure <= label.max_hours_to_departure
+        ):
+            raise ConfigError(
+                f"block {block.name}: max_hours_to_departure must be inside the label domain "
+                f"({label.min_hours_to_departure}, {label.max_hours_to_departure}]"
+            )

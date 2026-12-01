@@ -41,6 +41,10 @@ def test_registered_blocks_are_pinned() -> None:
     assert forward.observed_start == datetime(2026, 9, 14, tzinfo=UTC)
     assert forward.observed_end == datetime(2026, 11, 13, 18, 15, 49, tzinfo=UTC)
     assert (forward.departure_start, forward.departure_end) == (date(2026, 10, 1), date(2026, 11, 12))
+    assert forward.max_hours_to_departure == 168
+    assert [(item.amended_at, item.fields) for item in forward.amendments] == [
+        (date(2026, 12, 1), ("max_hours_to_departure",))
+    ]
 
     reserved = blocks["nav-1202"]
     assert (reserved.role, reserved.schema_version, reserved.source_profile) == ("reserved", 2, "dbnav")
@@ -54,10 +58,20 @@ def test_registered_blocks_are_pinned() -> None:
     assert reserved.qa.extend_until == datetime(2026, 12, 31, tzinfo=UTC)
     assert reserved.min_eligible_snapshots == 100_000
     assert reserved.min_departure_dates_per_band == 10
+    # Amended before the window opened: the 8-day MID scrape tier leaves no 20-28 h check beyond 168 h.
+    assert reserved.max_hours_to_departure == 168
+    assert [(item.amended_at, item.fields) for item in reserved.amendments] == [
+        (date(2026, 12, 1), ("max_hours_to_departure",))
+    ]
+    assert reserved.evaluation_hours(24, 720) == (24, 168)
+    assert reserved.evaluation_bands(24, 720) == ("1-3d", "3-5d", "5-7d")
 
     development = blocks["nav-dev"]
     assert development.role == "development"
     assert development.observed_end == reserved.observed_start
+    assert development.max_hours_to_departure is None
+    assert development.amendments == ()
+    assert development.evaluation_bands(24, 720) == ("1-3d", "3-5d", "5-7d", "7-14d", "14-30d")
 
 
 def test_registered_blocks_match_the_training_config() -> None:
@@ -96,6 +110,21 @@ def test_registered_blocks_match_the_training_config() -> None:
             },
             "extend_until must not be before",
         ),
+        (
+            {"amendments": [{"amended_at": "2026-11-30", "fields": ["observed_end"], "reason": "x"}]},
+            "cannot predate the registration",
+        ),
+        (
+            {"amendments": [{"amended_at": "2026-12-01", "fields": ["horizon"], "reason": "x"}]},
+            "must name block fields",
+        ),
+        (
+            {"amendments": [{"amended_at": "2026-12-01", "fields": ["max_hours_to_departure"], "reason": " "}]},
+            "needs a reason",
+        ),
+        ({"amendments": [{"fields": ["observed_end"], "reason": "x"}]}, "amended_at is required"),
+        ({"amendments": {"fields": []}}, "must be a list"),
+        ({"max_hours_to_departure": 0}, "positive integer"),
     ],
 )
 def test_invalid_blocks_are_rejected(overrides: dict[str, object], message: str) -> None:
@@ -126,6 +155,9 @@ def test_blocks_must_not_overlap_training(tmp_path: Path) -> None:
     unknown_fold = _parse(_block(model_fold="forward-0101"))
     with pytest.raises(ConfigError, match="not a protocol fold"):
         validate_against(unknown_fold, config)
+    for hours in (24, 721):
+        with pytest.raises(ConfigError, match="inside the label domain"):
+            validate_against(_parse(_block(max_hours_to_departure=hours)), config)
 
 
 def test_missing_and_malformed_files_raise(tmp_path: Path) -> None:
