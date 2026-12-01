@@ -6,7 +6,7 @@ import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { type ScheduleItem, type ParquetRow, type TtdTier } from './types.js';
 import { rowsToParquet } from './parquet.js';
 import { buildRows } from './rows.js';
-import { computeTtdTier, computeNextScrapeAt, dueKey, tierRank, TIER_QUERY_ORDER } from './ttd.js';
+import { computeTtdTier, computeNextScrapeAt, departureDayStarted, dueKey, tierRank, TIER_QUERY_ORDER } from './ttd.js';
 import { positiveIntFromEnv } from './env.js';
 import { fetchDayJourneys } from './client.js';
 import { ROUTE_CATALOG } from './routes.js';
@@ -185,14 +185,11 @@ async function retryLater(target: ScheduleItem, delayMs: number, now: Date): Pro
  * `next_scrape_at` alone, which served whatever had been starved longest: with a
  * backlog that meant 4-week-out departures jumping ahead of next week's.
  *
- * Targets whose departure day has passed are deleted rather than scraped: DB
- * returns no prices for them, so they only consume budget. Their TTL would remove
- * them two days later anyway.
+ * Targets whose departure day has started in Berlin are deleted rather than
+ * scraped: DB returns no journeys for the current day, so they only consume
+ * budget. Their TTL would remove them two days later anyway.
  */
-async function selectDueTargets(
-  now: Date,
-  today: string
-): Promise<{ targets: ScheduleItem[]; expired: number; backlog: boolean }> {
+async function selectDueTargets(now: Date): Promise<{ targets: ScheduleItem[]; expired: number; backlog: boolean }> {
   const targets: ScheduleItem[] = [];
   let expired = 0;
   // True when the due queue is deeper than one batch: either a tier returned a
@@ -230,7 +227,7 @@ async function selectDueTargets(
       );
 
       for (const item of (page.Items ?? []) as ScheduleItem[]) {
-        if (item.departure_date < today) {
+        if (departureDayStarted(item.departure_date, now)) {
           await ddb.send(new DeleteCommand({ TableName: TABLE_NAME, Key: { pk: item.pk, sk: 'SCHEDULE' } }));
           expired++;
           continue;
@@ -286,9 +283,8 @@ export const handler = async (): Promise<void> => {
 
 async function pollerHandlerInner(start: number): Promise<boolean> {
   const now = new Date(start);
-  const today = now.toISOString().slice(0, 10);
 
-  const { targets, expired, backlog } = await selectDueTargets(now, today);
+  const { targets, expired, backlog } = await selectDueTargets(now);
   // `backlog` is logged as a number so a CloudWatch metric filter can extract it.
   logger.info('Poller started', { targets: targets.length, expiredRemoved: expired, backlog: backlog ? 1 : 0 });
 

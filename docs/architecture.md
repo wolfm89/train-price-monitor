@@ -79,8 +79,9 @@ the DB transport in `shared/`.
 - **Poller** (every 15 minutes) queries the `ByDue` GSI once per TTD tier in NEAR → MID → FAR order,
   so near departures win when capacity is short. It reads up to 20 targets, makes two DB Vendo
   bestprice calls per target (first and second class), writes a `batch_*.parquet` file to
-  `prices/year=/month=/day=/`, and reschedules each target. Targets whose departure day has passed
-  are deleted instead of scraped.
+  `prices/year=/month=/day=/`, and reschedules each target. Targets whose departure day has started
+  in Europe/Berlin are deleted instead of scraped, because DB returns no journeys for the current
+  day.
 - **Compactor** (03:00 UTC) merges the previous day's `batch_*` files into one `daily_*` file. It
   verifies row counts and content fingerprints before deleting the source files, and re-merges any
   existing daily data. A run with no `batch_*` files is a no-op, so retries are safe.

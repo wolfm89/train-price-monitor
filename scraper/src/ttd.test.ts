@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { computeNextScrapeAt, computeTtdTier, dueKey, scheduleBounds, tierRank, TIER_QUERY_ORDER } from './ttd.js';
+import {
+  berlinDate,
+  computeNextScrapeAt,
+  computeTtdTier,
+  departureDayStarted,
+  dueKey,
+  scheduleBounds,
+  tierRank,
+  TIER_QUERY_ORDER,
+} from './ttd.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -227,5 +236,23 @@ describe('dueKey and tier ordering', () => {
     assert.equal(tierRank('NEAR'), 0);
     assert.equal(tierRank('MID'), 1);
     assert.equal(tierRank('FAR'), 2);
+  });
+});
+
+describe('departure day in Berlin', () => {
+  it('switches to the next Berlin day at local midnight in winter and summer', () => {
+    assert.equal(berlinDate(new Date('2026-11-27T22:59:59Z')), '2026-11-27');
+    assert.equal(berlinDate(new Date('2026-11-27T23:00:00Z')), '2026-11-28');
+    assert.equal(berlinDate(new Date('2026-07-10T21:59:59Z')), '2026-07-10');
+    assert.equal(berlinDate(new Date('2026-07-10T22:00:00Z')), '2026-07-11');
+  });
+
+  it('treats a target as started from Berlin midnight of its departure day', () => {
+    // 23:10 UTC is already the departure day in Berlin, when DB stops returning it.
+    const lateEvening = new Date('2026-11-27T23:10:00Z');
+    assert.equal(departureDayStarted('2026-11-28', lateEvening), true);
+    assert.equal(departureDayStarted('2026-11-27', lateEvening), true);
+    assert.equal(departureDayStarted('2026-11-29', lateEvening), false);
+    assert.equal(departureDayStarted('2026-11-28', new Date('2026-11-27T22:50:00Z')), false);
   });
 });
