@@ -21,6 +21,7 @@ from tpm_analytics import calendar
 from tpm_analytics.silver._duck import connect, read_parquet
 from tpm_analytics.training import backtest as backtest_protocol
 from tpm_analytics.training import model as training_model
+from tpm_analytics.training.blocks import DEFAULT_BLOCKS_PATH, EvalBlock, load_blocks, validate_against
 from tpm_analytics.training.config import DEFAULT_CONFIG_PATH, TrainingConfig, load_config
 from tpm_analytics.training.dataset import DatasetStats, SplitStats, _git_state, build_dataset
 from tpm_analytics.training.features import CALENDAR_SETS, FeatureSpec, feature_spec, study_feature_spec
@@ -96,8 +97,61 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="always build a fresh dataset, even when a matching cached build exists",
     )
+    parser.add_argument(
+        "--eval-block",
+        default=None,
+        metavar="NAME",
+        help="build one pre-registered evaluation block (labelled, never used for training) and stop",
+    )
+    parser.add_argument(
+        "--blocks",
+        type=Path,
+        default=DEFAULT_BLOCKS_PATH,
+        help="evaluation-block registry (default: config/eval-blocks.json)",
+    )
+    parser.add_argument(
+        "--block-sample-rate",
+        type=float,
+        default=1.0,
+        help="route-day sample for an evaluation block build (default 1.0)",
+    )
+    parser.add_argument(
+        "--allow-reserved",
+        action="store_true",
+        help="allow building a reserved block; this materialises its outcomes (final evaluation only)",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser
+
+
+def _select_block(args: argparse.Namespace, config: TrainingConfig) -> tuple[EvalBlock, tuple[EvalBlock, ...], str]:
+    """Validate the evaluation-block flags and return the block, the excluded blocks and the file hash."""
+    conflicts = {
+        "--forward": args.forward,
+        "--profile": args.profile,
+        "--feature-study": args.feature_study,
+        "--evaluate-test": args.evaluate_test,
+        "--score-forward": args.score_forward is not None,
+        "--cache-dir": args.cache_dir is not None,
+        "--forward-availability": args.forward_availability is not None,
+    }
+    used = [flag for flag, active in conflicts.items() if active]
+    if used:
+        raise ValueError(f"--eval-block builds a block only; do not combine it with {', '.join(used)}")
+    if not 0 < args.block_sample_rate <= 1:
+        raise ValueError("--block-sample-rate must be in (0, 1]")
+    blocks = load_blocks(args.blocks)
+    validate_against(blocks, config)
+    block = blocks.get(args.eval_block)
+    if block is None:
+        raise ValueError(f"unknown evaluation block {args.eval_block!r}; registered: {sorted(blocks)}")
+    if block.role == "reserved" and not args.allow_reserved:
+        raise ValueError(
+            f"block {block.name} is reserved: building it materialises outcomes that must stay unread "
+            "until the scored final run; pass --allow-reserved only for that run"
+        )
+    excluded = tuple(other for other in blocks.values() if other.role == "reserved" and other.name != block.name)
+    return block, excluded, hashlib.sha256(args.blocks.read_bytes()).hexdigest()
 
 
 def _dataset_code_hash() -> str:
@@ -312,8 +366,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--feature-study fixes the calendar arms; do not pass --calendar-features")
             if args.forward_availability is not None and not args.forward_availability.is_file():
                 raise ValueError(f"forward availability file not found: {args.forward_availability}")
-        if args.forward_availability is not None and not args.feature_study:
+        if args.forward_availability is not None and not args.feature_study and args.eval_block is None:
             raise ValueError("--forward-availability requires --feature-study")
+        if args.eval_block is None and (args.allow_reserved or args.block_sample_rate != 1.0):
+            raise ValueError("--allow-reserved and --block-sample-rate require --eval-block")
+        selected_block = _select_block(args, config) if args.eval_block is not None else None
         study_offsets = tuple(config.features.analog_departure_offsets_days)
         if args.feature_study:
             if args.forward_availability is None:
@@ -369,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         if (
             not args.profile
             and not args.forward
+            and selected_block is None
             and not args.no_dataset_cache
             and code_sha is not None
             and code_dirty is False
@@ -416,8 +474,18 @@ def main(argv: list[str] | None = None) -> int:
                     strict_chains=args.strict_chains,
                     forward=args.forward,
                     study=args.feature_study,
+                    block=None if selected_block is None else selected_block[0],
+                    excluded_blocks=() if selected_block is None else selected_block[1],
+                    block_sample_rate=args.block_sample_rate,
+                    blocks_sha256=None if selected_block is None else selected_block[2],
                 )
-                if cache_root is not None and dataset_key is not None and not args.profile and not args.forward:
+                if (
+                    cache_root is not None
+                    and dataset_key is not None
+                    and not args.profile
+                    and not args.forward
+                    and selected_block is None
+                ):
                     try:
                         _mark_dataset_cache(work_dir, dataset_key)
                         _store_dataset(cache_root, dataset_key, work_dir)
@@ -455,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 context_connection.close()
                 shutil.rmtree(study_temp, ignore_errors=True)
-        if args.profile or args.forward:
+        if args.profile or args.forward or selected_block is not None:
             os.replace(work_dir, out_dir)
             print(json.dumps(stats.to_dict(), indent=2, sort_keys=True, default=str))
             return 0

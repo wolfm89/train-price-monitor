@@ -492,6 +492,27 @@ October–November v1 departures, observed from the 14 September forward cutoff;
 frozen v1 model is scored on the reserved blocks once, in the final evaluation; until then their
 labels are not read.
 
+`--eval-block NAME` builds one registered block and stops; it never trains and never writes the
+training splits:
+
+```bash
+mise run //analytics:train -- --source .data/silver/<build> --eval-block nav-dev --out artifacts/nav-dev
+```
+
+The block uses the training feature spec, chains and next-day labels. History is every earlier
+row of the block's departures in any source era (v1 rows feed a v2 snapshot's history when the
+itinerary key matches); only the block's own population (window, schema, source, departures)
+becomes snapshots, with `split` set to the block name. Rows after `observed_end` plus the 28 h
+check window are never read, and the snapshot population of every other reserved block is
+excluded, so a development build cannot see reserved fares. Rows of another schema or source inside
+the window fail the build. Output: `eval_block/<name>.parquet`, `eval_block_column_roles.json`
+(`schema_version`, `source_profile`, `source_era` and `history_crosses_source` are audit columns)
+and `eval_block_manifest.json` with counts by TTD band, per-day target-scrapes and scrape gaps, the
+registered floors and a content digest. Development blocks also record the censoring table and the
+listing-fallback share; reserved blocks withhold every outcome statistic. Building a reserved block
+needs `--allow-reserved` and belongs to the scored final run. `--block-sample-rate` samples
+route-days (default 1.0).
+
 `--feature-study` is the reproducible feature-family study. It builds one dataset with every
 candidate column (`calendar.feature_set = full` plus the analog-departure columns), fits the frozen
 HGB + temperature recipe on the development folds only and refuses `--evaluate-test`. It requires

@@ -209,7 +209,13 @@ v2-only and mixed-schema input.
   block (`v1-forward`, `nav-1202`) must not be edited after registration, and nobody reads its
   labels, prevalence or model scores before the scored 7b run; `test_registered_blocks_are_pinned`
   makes any edit visible in review. A `development` block (`nav-dev`) may be inspected. A block
-  never feeds training, selection, calibration or thresholds.
+  never feeds training, selection, calibration or thresholds. `--eval-block NAME` builds one block
+  with the training features and labels and stops; it refuses `--forward`, `--profile`,
+  `--feature-study`, `--evaluate-test`, `--score-forward` and `--cache-dir`, and a reserved block
+  also needs `--allow-reserved` (final scored run only). A block build reads no row after
+  `observed_end + 28 h`, excludes every other reserved block's snapshot population and must leave
+  the training splits byte-identical; `test_block_build_leaves_the_training_splits_untouched`
+  guards that.
 - The automatic dataset cache lives in `artifacts/.cache/datasets` and is keyed by config, source
   build/manifest identity, strict-chain mode, dataset-code hash and a clean tree. Use
   `--no-dataset-cache` for an independent build; reuse verifies every split, profile and column-role
