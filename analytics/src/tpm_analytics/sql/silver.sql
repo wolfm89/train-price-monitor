@@ -52,15 +52,14 @@ COPY (
         FROM eligible b
     ),
 
-    -- Deduplicate only keys that actually repeat. A global window over all ~107M rows spills
-    -- more than 9 GB and does not fit the Lambda /tmp; the duplicate set is tiny, so the window
-    -- only sees those rows. hash() gives NULL-safe key equality: USING does not match NULL keys.
-    -- A hash collision is caught by the removed-rows-vs-duplicate-rows check, never silent loss.
+    -- Deduplicate only keys that actually repeat. A global window over all ~109M rows spills
+    -- more than 9 GB and does not fit the Lambda /tmp; `build.py` precomputes `dedupe_keys` one
+    -- observed month at a time so the repeating-hash set stays tiny (<1 MB) without a corpus-wide
+    -- hash table. Partitioning the small duplicate subset by the exact `DEDUPE_KEY` columns means
+    -- a 64-bit hash collision never drops a unique row, and `build.py` independently checks the
+    -- removed count against exact duplicates.
     dedupe_keys AS (
-        SELECT hash({{DEDUPE_KEY}}) AS key_hash
-        FROM normalised
-        GROUP BY ALL
-        HAVING count(*) > 1
+        {{DEDUPE_KEYS_SOURCE}}
     ),
 
     -- The compactor de-duplicates by this key, but a day that was compacted twice, or whose
@@ -77,7 +76,7 @@ COPY (
         FROM normalised n
         SEMI JOIN dedupe_keys d ON hash({{DEDUPE_KEY}}) = d.key_hash
         QUALIFY row_number() OVER (
-            PARTITION BY hash({{DEDUPE_KEY}})
+            PARTITION BY {{DEDUPE_KEY}}
             ORDER BY observed_at, departure_planned, arrival_planned, duration_minutes,
                 load_factor, fare_lowest_eur, transfers, train_type, train_number,
                 origin_name, dest_name, days_to_departure, load_factor_ordinal,

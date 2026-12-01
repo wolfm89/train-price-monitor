@@ -116,8 +116,8 @@ directly.
 | `SILVER_BUCKET`        | Analytics | —                                   | CDK                | Shared scraper bucket.                                                   |
 | `SILVER_PREFIX`        | Analytics | `silver`                            | CDK                | Prefix for builds, pointer and quality reports.                          |
 | `BRONZE_SOURCE`        | Analytics | `s3://<bucket>/prices/**/*.parquet` | CDK                | Bronze glob; the handler lists the snapshot.                             |
-| `SILVER_THREADS`       | Analytics | `2`                                 | CDK                | DuckDB threads for the build.                                            |
-| `SILVER_MEMORY_LIMIT`  | Analytics | `6GB`                               | CDK                | DuckDB memory limit.                                                     |
+| `SILVER_THREADS`       | Analytics | `4`                                 | CDK                | DuckDB threads for the build.                                            |
+| `SILVER_MEMORY_LIMIT`  | Analytics | `4GB`                               | CDK                | DuckDB memory limit.                                                     |
 | `SILVER_MAX_TEMP_SIZE` | Analytics | `7GB`                               | CDK                | DuckDB spill cap.                                                        |
 | `SILVER_KEEP`          | Analytics | `2`                                 | CDK                | Number of silver builds to retain.                                       |
 | `TRANSFORM_VERSION`    | Analytics | commit SHA or `sql-<hash>`          | CDK/CI             | Recorded in the silver manifest.                                         |

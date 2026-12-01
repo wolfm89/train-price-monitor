@@ -99,30 +99,27 @@ refused: an existing target, a failed gate, an empty corpus, a URI instead of a 
 DuckDB/OS error. argparse also exits 2 for a usage error. Linux and macOS are supported;
 Windows is untested.
 
-## Scale (measured 2026-11-16)
+## Scale (measured 2026-12-01)
 
-The full history is 107,337,180 bronze rows in 245 files (1.7 GB) and produces 1.5 GB of silver in
-8 departure-month partitions. The first production invocation with 8 GB DuckDB memory, 4 threads and a 5 GB temp limit failed
-after 66 s when DuckDB's spill cap was exhausted (`5GB` is decimal, 4.7 GiB; the 10,231 MB Max Memory
-reported by Lambda includes `/tmp` page cache, not a Lambda OOM). The working local profile is 6 GB
-DuckDB memory, 2 threads and a 7 GB temp limit (`7GB` = 6.5 GiB): the verified build takes 8m04s,
-removes 1,162 duplicate observations and peaks at 3.5 GB of spill. The dedupe computes a null-safe
-key hash, identifies only the repeating keys and applies the row window to that small set; a global
-window over all rows needs more than 9 GB of spill. The deployed Lambda builds took 576 s / 573 s
-(build phase) and removed 1,164 duplicates; `build_budget_seconds=690` leaves room for the 20 s
-publish.
+The corpus is 108,894,062 bronze rows in 260 files (1.76 GB) and produces 1.53 GB of silver in 9
+departure-month partitions. Deduplication runs month-by-month on `observed_at` and the quality
+gate checks duplicates one `(departure_year, departure_month)` partition at a time via a 2-phase
+hash filter, keeping peak RAM bounded by a single month instead of the full history. With
+`threads=4`, `memory_limit=4GB` and `max_temp_size=7GB`, a full local verified build takes 160 s,
+peaks at 4,483 MB RSS and 566 MB of DuckDB spill (down from 341 s / 6,117 MB RSS / 4,838 MB spill
+with the earlier global `GROUP BY`).
 
-The Lambda is sized for that corpus: 10,240 MB memory, 10,240 MB ephemeral storage, 900 s,
-`memory_limit=6GB`, `threads=2`, `SILVER_MAX_TEMP_SIZE=7GB`. Measure the next production run before
-trusting the schedule. If the corpus outgrows it, split the build by departure month.
+The Lambda runs with 10,240 MB memory (6 vCPUs), 10,240 MB ephemeral storage, 900 s timeout,
+`SILVER_THREADS=4`, `SILVER_MEMORY_LIMIT=4GB`, `SILVER_MAX_TEMP_SIZE=7GB` (`build_budget_seconds=690`,
+`publish_reserve_seconds=180`).
 
 ```bash
 uv run python -m tpm_analytics.silver.build \
   --source '/data/prices/**/*.parquet' --target /data/silver \
-  --threads 2 --memory-limit 6GB --max-temp-size 7GB
+  --threads 4 --memory-limit 4GB --max-temp-size 7GB
 ```
 
-Re-run this before an engine upgrade and before the stack lands. It is not part of CI.
+Re-run this before an engine upgrade. It is not part of CI.
 
 ## Publishing
 

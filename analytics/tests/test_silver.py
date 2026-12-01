@@ -540,12 +540,77 @@ def test_dedupe_survivor_is_deterministic_across_file_order(tmp_path: Path, duck
 
 
 def test_coarse_dedupe_hash_is_rejected(tmp_path: Path, bronze_glob: str) -> None:
-    """A hash collision/coarse key must fail the removed-vs-duplicate check, not drop rows."""
+    """A coarse dedupe partition key must fail the removed-vs-duplicate check, not drop rows."""
     sql = Path(__file__).parents[1] / "src" / "tpm_analytics" / "sql" / "silver.sql"
     coarse = tmp_path / "silver-coarse.sql"
-    coarse.write_text(sql.read_text().replace("hash({{DEDUPE_KEY}})", "hash({{DEDUPE_KEY}}) % 2"))
+    coarse.write_text(
+        sql.read_text()
+        .replace("{{DEDUPE_KEYS_SOURCE}}", "SELECT 0::UBIGINT AS key_hash")
+        .replace("hash({{DEDUPE_KEY}})", "0::UBIGINT")
+        .replace("PARTITION BY {{DEDUPE_KEY}}", "PARTITION BY route_id")
+    )
     with pytest.raises(quality.QualityError, match="removed rows != duplicate rows"):
         run_build(bronze_glob, tmp_path / "silver-coarse", sql_path=coarse)
+
+
+def test_hash_collision_does_not_drop_unique_rows(tmp_path: Path) -> None:
+    """A duplicate in month A sharing a hash bucket with a unique row in month B keeps the unique row."""
+    root = tmp_path / "collision"
+    aug_dup = v1_row(
+        observed_at=datetime(2026, 8, 15, 10, 0),
+        departure_planned=datetime(2026, 8, 20, 10, 0),
+        arrival_planned=datetime(2026, 8, 20, 14, 0),
+    )
+    nov_unique = bronze_row(
+        observed_at=datetime(2026, 11, 15, 10, 0),
+        departure_planned=datetime(2026, 11, 20, 10, 0),
+        arrival_planned=datetime(2026, 11, 20, 14, 0),
+    )
+    write_bronze(root / "day=01", [aug_dup, dict(aug_dup)], schema_version=1)
+    write_bronze(root / "day=02", [nov_unique], schema_version=2)
+    sql = Path(__file__).parents[1] / "src" / "tpm_analytics" / "sql" / "silver.sql"
+    colliding = tmp_path / "silver-collision.sql"
+    colliding.write_text(
+        sql.read_text()
+        .replace("{{DEDUPE_KEYS_SOURCE}}", "SELECT 0::UBIGINT AS key_hash")
+        .replace("hash({{DEDUPE_KEY}})", "0::UBIGINT")
+    )
+    stats = run_build(str(root / "**" / "*.parquet"), tmp_path / "silver-collision", sql_path=colliding)
+    assert stats.rows_in == 3
+    assert stats.rows_out == 2
+    assert stats.duplicates_removed == 1
+
+
+def test_multi_month_dedupe_handles_duplicates_in_each_month(tmp_path: Path, caplog) -> None:
+    """Month-by-month deduplication removes exact repeats and emits per-phase progress logs."""
+    root = tmp_path / "multi-month"
+    aug = v1_row(
+        observed_at=datetime(2026, 8, 15, 10, 0),
+        departure_planned=datetime(2026, 8, 20, 10, 0),
+        arrival_planned=datetime(2026, 8, 20, 14, 0),
+    )
+    aug_other = v1_row(
+        observed_at=datetime(2026, 8, 15, 11, 0),
+        departure_planned=datetime(2026, 8, 20, 10, 0),
+        arrival_planned=datetime(2026, 8, 20, 14, 0),
+        fare_lowest_eur=59.99,
+    )
+    nov = bronze_row(
+        observed_at=datetime(2026, 11, 15, 10, 0),
+        departure_planned=datetime(2026, 11, 20, 10, 0),
+        arrival_planned=datetime(2026, 11, 20, 14, 0),
+    )
+    write_bronze(root / "day=01", [aug, dict(aug), aug_other], schema_version=1)
+    write_bronze(root / "day=02", [nov, dict(nov)], schema_version=2)
+    with caplog.at_level("INFO", logger="tpm_analytics.silver.build"):
+        stats = run_build(str(root / "**" / "*.parquet"), tmp_path / "silver-multi-month")
+    assert stats.rows_in == 5
+    assert stats.rows_out == 3
+    assert stats.duplicates_removed == 2
+    assert stats.verified is True
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    for marker in ("build scan", "build dedupe", "build copy", "build quality", "build verified"):
+        assert marker in messages
 
 
 EXPECTED_SILVER_COLUMNS = (

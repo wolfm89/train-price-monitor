@@ -1,13 +1,42 @@
 """DuckDB session and path helpers shared by the silver build and its checks."""
 
+import contextlib
 import os
-from collections.abc import Sequence
+import resource
+import sys
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import duckdb
 
 from tpm_analytics.silver.config import load_config
+
+
+def peak_rss_mib() -> int:
+    """Process peak resident set size in MiB (normalised across Linux KiB and macOS bytes)."""
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return int(raw // divisor)
+
+
+@contextlib.contextmanager
+def metadata_cache(connection: duckdb.DuckDBPyConnection) -> Generator[None]:
+    """Enable DuckDB's HTTP + Parquet metadata caches for multi-scan build phases, then reset.
+
+    Resetting before ``quality.check`` ensures the post-COPY bronze row-count freshness check still
+    reads live object metadata rather than cached footers.
+    """
+    connection.execute("SET parquet_metadata_cache = true")
+    connection.execute("SET enable_http_metadata_cache = true")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(duckdb.Error):
+            connection.execute("SET parquet_metadata_cache = false")
+        with contextlib.suppress(duckdb.Error):
+            connection.execute("SET enable_http_metadata_cache = false")
+
 
 _CONFIG = load_config()
 DEFAULT_THREADS = _CONFIG.local.threads
@@ -83,7 +112,6 @@ def connect(
         connection.execute(f"SET max_temp_directory_size = '{sql_string(max_temp_size)}'")
         connection.execute(f"SET temp_directory = '{sql_string(temp_directory.as_posix())}'")
         connection.execute("SET preserve_insertion_order = false")
-        connection.execute("SET enable_object_cache = true")
         connection.execute(f"SET threads = {int(threads)}")
         bundled = extensions if extensions is not None else extension_directory()
         if bundled is not None:
