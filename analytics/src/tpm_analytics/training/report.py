@@ -841,6 +841,96 @@ def _report(
         if v2_identity
         else "No v2 rows are present in the source; the v2-internal identity audit is omitted."
     )
+    source_shift = stats.profile.get("source_shift")
+    source_shift_section = "Only one source era is present; the source-shift audit is omitted."
+    if source_shift:
+        era_table = _table(
+            ["era", "rows", "first observed", "last observed", "unpriced", "numeric train no.", "load factors"],
+            [
+                [
+                    item["era"],
+                    item["rows"],
+                    item["first_observed"][:16],
+                    item["last_observed"][:16],
+                    _p(item["unpriced_share"]),
+                    _p(item["numeric_train_share"]),
+                    ", ".join(item["load_factor_values"]),
+                ]
+                for item in source_shift["eras"]
+            ],
+        )
+
+        def _control(item: dict[str, Any], key: str) -> Any:
+            control = item.get("control") or {}
+            return control.get(key)
+
+        boundary_table = _table(
+            [
+                "boundary",
+                "at",
+                "series",
+                "same key",
+                "control",
+                "price pairs",
+                "equal",
+                "control equal",
+                "down",
+                "control down",
+                "mean log ratio",
+                "control",
+            ],
+            [
+                [
+                    f"{item['before']} → {item['after']}",
+                    item["at"][:16],
+                    item["series"],
+                    _p(item["continuation"]),
+                    _p(_control(item, "continuation")),
+                    item["price_pairs"],
+                    _p(item["price_equal"]),
+                    _p(_control(item, "price_equal")),
+                    _p(item["price_down"]),
+                    _p(_control(item, "price_down")),
+                    _fmt(item["price_mean_log_ratio"]),
+                    _fmt(_control(item, "price_mean_log_ratio")),
+                ]
+                for item in source_shift["boundaries"]
+            ],
+        )
+        vocabulary_table = _table(
+            ["column", "era", "rows", "unseen rows", "unseen share", "top unseen values"],
+            [
+                [
+                    item["column"],
+                    item["era"],
+                    item["rows"],
+                    item["unseen_rows"],
+                    _p(item["unseen_share"]),
+                    ", ".join(item["unseen_values"]) or "—",
+                ]
+                for item in source_shift["vocabulary"]
+                if item["unseen_rows"]
+            ],
+        )
+        source_shift_section = (
+            "Source eras: `v1` (schema 1), `v2-web` (schema 2, DB web API) and `v2-nav` (schema 2, "
+            "DB Navigator API). At each boundary, `same key` is the share of itineraries priced at "
+            "a route-day's last scrape before the boundary whose itinerary key is present at its "
+            "first scrape after it; the price columns compare each key's last fare before with its "
+            "first fare after (both within 36 h). `control` is the same measurement inside one era "
+            "72 h later (or earlier). A gap between the boundary and its control is a source "
+            "change, not normal churn. Vocabulary rows list categorical values that never occur in "
+            "the v1 training departures; the encoder maps them to the missing code.\n\n"
+            + era_table
+            + "\n\n"
+            + boundary_table
+            + "\n\n"
+            + (
+                vocabulary_table
+                if any(item["unseen_rows"] for item in source_shift["vocabulary"])
+                else "No unseen categorical values."
+            )
+        )
     chain_v2_section = (
         "The v2 handover audit compares the v1 chains with the v2 `journey_id` sequence, per "
         "`(journey_id, service_class)` because the v2 id does not distinguish service class. "
@@ -1394,6 +1484,10 @@ include test departures. They are not the 24 h-30 d model domain.
 {chain_v2_section}
 
 {v2_identity_section}
+
+### Source shift
+
+{source_shift_section}
 
 ### Same-scrape key audit
 

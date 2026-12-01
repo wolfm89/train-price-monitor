@@ -31,6 +31,7 @@ from tpm_analytics.training.analog import create_analog_features
 from tpm_analytics.training.audits import (
     duplicate_audit,
     scrape_gap_audit,
+    source_shift_audit,
     v2_chain_audit,
     v2_identity_audit,
 )
@@ -1732,6 +1733,7 @@ def _profile(
         "chain": chain_stats.to_dict(),
         "chain_v2": v2_chain_audit(connection, source_sql, strict=chain_stats.strict),
         "v2_identity": v2_identity_audit(connection, source_sql),
+        "source_shift": source_shift_audit(connection, source_sql, train_end=config.splits.test_end.isoformat()),
         "duplicates": duplicate_audit(connection),
         "scrape_gap": scrape_gap_audit(connection),
         "headroom": [

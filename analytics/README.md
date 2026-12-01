@@ -578,7 +578,13 @@ disappearance is a corpus-level diagnostic that includes test departures.
 
 The profile also reports the causal chain link rate and incarnation count, the v2 `journey_id`
 overlap (split/merge rate), route-day scrape cadence, same-scrape duplicate keys and the
-cross-sections whose three-peer status depends on them. `column_roles.json` lists every output
+cross-sections whose three-peer status depends on them. The **source-shift audit** splits the
+corpus into `v1`, `v2-web` (schema 2, DB web API) and `v2-nav` (schema 2, DB Navigator API from
+2026-11-23 16:29 UTC) and, at each boundary, reports identical-itinerary-key continuation and fare
+continuity next to a same-era control, plus categorical values never seen in the v1 training
+departures. On `20261129T122501Z-62a1b1e5` the key continues 99.9 % across the schema cutover
+but only 86.1 % across the API switch (control 99.0 %), because the Navigator API names regional
+trains by line (`RE5`) instead of by number. `column_roles.json` lists every output
 column as `features`, `candidate_feature` (study-only), `labels` or `audit`;
 `observation_week` is the Europe/Berlin ISO week.
 
