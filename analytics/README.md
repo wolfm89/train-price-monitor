@@ -485,6 +485,35 @@ all-route build exceeds the host memory ceiling; a later sample-scale run raises
 `--score-forward PATH` fits the 14 September forward fold, scores that Parquet and writes
 `forward_predictions.parquet` plus `forward_smoke.json`; it computes no labels or metrics.
 
+Evaluation blocks are pre-registered in `config/eval-blocks.json`, separate from `training.json`
+so they never affect training hashes or caches:
+
+- **`v1-forward`** (reserved): Oct–Nov v1 departures observed from `2026-09-14`, scored on 24–168 h.
+- **`nav-dev`** (development): `dbnav` snapshots `2026-11-23 16:29 → 11-30 20:00 UTC` (28 h before
+  `nav-1202` opens, free to inspect).
+- **`nav-1202`** (reserved): `dbnav` snapshots `2026-12-02 → 12-21 UTC` (extendable to `12-31` by
+  the day-level QA gate), scored on 24–168 h because the 8-day MID scrape tier leaves no next-day
+  check beyond 168 h.
+
+Check daily scrape QA and maturity without reading outcomes (`block_qa.json`, `ready_to_build`):
+
+```bash
+mise run //analytics:train -- --source .data/silver/<build> --block-qa nav-1202 --out artifacts/qa-nav-1202
+```
+
+Build one labelled block with the training features and chains (`eval_block/<name>.parquet`,
+`eval_block_column_roles.json`, `eval_block_manifest.json`) and stop:
+
+```bash
+mise run //analytics:train -- --source .data/silver/<build> --eval-block nav-dev --out artifacts/nav-dev
+```
+
+History may cross earlier eras; snapshots come only from the block's window, schema and source.
+Every other reserved block (through `extend_until`) is excluded, and rows past
+`effective_observed_end + 28 h` are never read. Reserved builds require `--allow-reserved`, a
+passing QA gate and mature labels, and withhold outcome statistics from the manifest.
+`--block-sample-rate` samples route-days (default 1.0).
+
 `--feature-study` is the reproducible feature-family study. It builds one dataset with every
 candidate column (`calendar.feature_set = full` plus the analog-departure columns), fits the frozen
 HGB + temperature recipe on the development folds only and refuses `--evaluate-test`. It requires
@@ -571,7 +600,13 @@ disappearance is a corpus-level diagnostic that includes test departures.
 
 The profile also reports the causal chain link rate and incarnation count, the v2 `journey_id`
 overlap (split/merge rate), route-day scrape cadence, same-scrape duplicate keys and the
-cross-sections whose three-peer status depends on them. `column_roles.json` lists every output
+cross-sections whose three-peer status depends on them. The **source-shift audit** splits the
+corpus into `v1`, `v2-web` (schema 2, DB web API) and `v2-nav` (schema 2, DB Navigator API from
+2026-11-23 16:29 UTC) and, at each boundary, reports identical-itinerary-key continuation and fare
+continuity next to a same-era control, plus categorical values never seen in the v1 training
+departures. On `20261129T122501Z-62a1b1e5` the key continues 99.9 % across the schema cutover
+but only 86.1 % across the API switch (control 99.0 %), because the Navigator API names regional
+trains by line (`RE5`) instead of by number. `column_roles.json` lists every output
 column as `features`, `candidate_feature` (study-only), `labels` or `audit`;
 `observation_week` is the Europe/Berlin ISO week.
 

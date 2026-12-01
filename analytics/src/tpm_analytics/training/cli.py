@@ -21,8 +21,19 @@ from tpm_analytics import calendar
 from tpm_analytics.silver._duck import connect, read_parquet
 from tpm_analytics.training import backtest as backtest_protocol
 from tpm_analytics.training import model as training_model
+from tpm_analytics.training.blocks import (
+    DEFAULT_BLOCKS_PATH,
+    EvalBlock,
+    canonical_reserved_blocks,
+    effective_exclusions,
+    load_blocks,
+    validate_against,
+    validate_forward_dates_against_reserved,
+    validate_training_isolation,
+)
 from tpm_analytics.training.config import DEFAULT_CONFIG_PATH, TrainingConfig, load_config
-from tpm_analytics.training.dataset import DatasetStats, SplitStats, _git_state, build_dataset
+from tpm_analytics.training.dataset import DatasetStats, SplitStats, _git_state, build_block_qa, build_dataset
+from tpm_analytics.training.eval_block import dataset_code_hash
 from tpm_analytics.training.features import CALENDAR_SETS, FeatureSpec, feature_spec, study_feature_spec
 from tpm_analytics.training.report import write_report
 from tpm_analytics.training.sources import resolve_source
@@ -96,27 +107,114 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="always build a fresh dataset, even when a matching cached build exists",
     )
+    parser.add_argument(
+        "--eval-block",
+        default=None,
+        metavar="NAME",
+        help="build one pre-registered evaluation block (labelled, never used for training) and stop",
+    )
+    parser.add_argument(
+        "--block-qa",
+        default=None,
+        metavar="NAME",
+        help="check one pre-registered block's daily scrape QA and maturity without reading outcomes, then stop",
+    )
+    parser.add_argument(
+        "--blocks",
+        type=Path,
+        default=DEFAULT_BLOCKS_PATH,
+        help="evaluation-block registry (default: config/eval-blocks.json)",
+    )
+    parser.add_argument(
+        "--block-sample-rate",
+        type=float,
+        default=1.0,
+        help="route-day sample for an evaluation block build (default 1.0)",
+    )
+    parser.add_argument(
+        "--allow-reserved",
+        action="store_true",
+        help="allow building or scoring a reserved block (final evaluation only)",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser
 
 
-def _dataset_code_hash() -> str:
-    """Dataset code hash."""
-    root = Path(__file__).resolve().parents[1]
-    excluded = {"backtest.py", "cli.py", "model.py", "report.py", "selection.py", "study.py", "__init__.py"}
-    files = sorted(
-        path for path in (root / "training").glob("*.py") if path.name not in excluded and path.name != "protocol.py"
-    )
-    files.extend((root / "calendar.py", root / "silver" / "_duck.py"))
-    files.append(root / "data" / "calendar.json")
-    lock = root.parent.parent / "uv.lock"
-    if lock.is_file():
-        files.append(lock)
-    digest = hashlib.sha256()
-    for path in files:
-        digest.update(path.relative_to(root.parent.parent).as_posix().encode("utf-8"))
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
+def _select_block(args: argparse.Namespace, config: TrainingConfig) -> tuple[EvalBlock, tuple[EvalBlock, ...], str]:
+    """Validate the evaluation-block flags and return the block, the excluded blocks and the file hash."""
+    conflicts = {
+        "--block-qa": args.block_qa is not None,
+        "--forward": args.forward,
+        "--profile": args.profile,
+        "--feature-study": args.feature_study,
+        "--evaluate-test": args.evaluate_test,
+        "--score-forward": args.score_forward is not None,
+        "--cache-dir": args.cache_dir is not None,
+        "--forward-availability": args.forward_availability is not None,
+        "--calendar-features": args.calendar_features is not None,
+    }
+    used = [flag for flag, active in conflicts.items() if active]
+    if used:
+        raise ValueError(f"--eval-block builds a block only; do not combine it with {', '.join(used)}")
+    if not 0 < args.block_sample_rate <= 1:
+        raise ValueError("--block-sample-rate must be in (0, 1]")
+    blocks = load_blocks(args.blocks)
+    validate_against(blocks, config)
+    block = blocks.get(args.eval_block)
+    if block is None:
+        raise ValueError(f"unknown evaluation block {args.eval_block!r}; registered: {sorted(blocks)}")
+    if block.role == "reserved" and not args.allow_reserved:
+        raise ValueError(
+            f"block {block.name} is reserved: building it materialises outcomes that must stay unread "
+            "until the scored final run; pass --allow-reserved only for that run"
+        )
+    excluded = effective_exclusions(block, blocks)
+    return block, excluded, hashlib.sha256(args.blocks.read_bytes()).hexdigest()
+
+
+def _select_block_qa(args: argparse.Namespace, config: TrainingConfig) -> tuple[EvalBlock, str]:
+    """Validate the ``--block-qa`` flags and return the block and registry hash."""
+    conflicts = {
+        "--eval-block": args.eval_block is not None,
+        "--forward": args.forward,
+        "--profile": args.profile,
+        "--feature-study": args.feature_study,
+        "--evaluate-test": args.evaluate_test,
+        "--score-forward": args.score_forward is not None,
+        "--cache-dir": args.cache_dir is not None,
+        "--forward-availability": args.forward_availability is not None,
+        "--calendar-features": args.calendar_features is not None,
+        "--allow-reserved": args.allow_reserved,
+        "--block-sample-rate": args.block_sample_rate != 1.0,
+    }
+    used = [flag for flag, active in conflicts.items() if active]
+    if used:
+        raise ValueError(f"--block-qa checks QA only; do not combine it with {', '.join(used)}")
+    blocks = load_blocks(args.blocks)
+    validate_against(blocks, config)
+    block = blocks.get(args.block_qa)
+    if block is None:
+        raise ValueError(f"unknown evaluation block {args.block_qa!r}; registered: {sorted(blocks)}")
+    effective_exclusions(block, blocks)
+    return block, hashlib.sha256(args.blocks.read_bytes()).hexdigest()
+
+
+def _check_forward_file_reserved(path: Path, reserved: tuple[EvalBlock, ...], *, allow_reserved: bool) -> None:
+    """Validate a ``--score-forward`` file exists and does not overlap a reserved block."""
+    if not path.is_file():
+        raise ValueError(f"forward file not found: {path}")
+    if allow_reserved:
+        return
+    connection = duckdb.connect()
+    try:
+        row = connection.execute(
+            "SELECT min(departure_date), max(departure_date) FROM read_parquet(?)",
+            [str(path)],
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is not None and row[0] is not None and row[1] is not None:
+        validate_forward_dates_against_reserved(row[0], row[1], reserved, allow_reserved=False)
 
 
 def _dataset_config_payload(config: TrainingConfig) -> dict[str, Any]:
@@ -312,8 +410,35 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--feature-study fixes the calendar arms; do not pass --calendar-features")
             if args.forward_availability is not None and not args.forward_availability.is_file():
                 raise ValueError(f"forward availability file not found: {args.forward_availability}")
-        if args.forward_availability is not None and not args.feature_study:
+        if (
+            args.forward_availability is not None
+            and not args.feature_study
+            and args.eval_block is None
+            and args.block_qa is None
+        ):
             raise ValueError("--forward-availability requires --feature-study")
+        if args.eval_block is None and args.block_qa is None and args.block_sample_rate != 1.0:
+            raise ValueError("--block-sample-rate requires --eval-block")
+        if (
+            args.allow_reserved
+            and args.eval_block is None
+            and not args.forward
+            and args.score_forward is None
+            and args.block_qa is None
+        ):
+            raise ValueError("--allow-reserved requires --eval-block, --forward or --score-forward")
+        selected_qa = _select_block_qa(args, config) if args.block_qa is not None else None
+        selected_block = _select_block(args, config) if args.eval_block is not None else None
+        if selected_block is None and selected_qa is None:
+            reserved_blocks = canonical_reserved_blocks()
+            validate_training_isolation(
+                reserved_blocks,
+                config,
+                forward=args.forward,
+                allow_reserved=args.allow_reserved,
+            )
+            if args.score_forward is not None:
+                _check_forward_file_reserved(args.score_forward, reserved_blocks, allow_reserved=args.allow_reserved)
         study_offsets = tuple(config.features.analog_departure_offsets_days)
         if args.feature_study:
             if args.forward_availability is None:
@@ -369,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
         if (
             not args.profile
             and not args.forward
+            and selected_block is None
+            and selected_qa is None
             and not args.no_dataset_cache
             and code_sha is not None
             and code_dirty is False
@@ -377,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             cache_root = args.dataset_cache_dir or (DEFAULT_CONFIG_PATH.parent.parent / "artifacts/.cache/datasets")
             dataset_key = _dataset_cache_key(
-                build_config, source_uri, _dataset_code_hash(), args.strict_chains, source, study=args.feature_study
+                build_config, source_uri, dataset_code_hash(), args.strict_chains, source, study=args.feature_study
             )
             restore_started = time.perf_counter()
             stats = _restore_dataset(
@@ -402,8 +529,19 @@ def main(argv: list[str] | None = None) -> int:
             secret=source.s3_secret,
         )
         study_context: dict[str, Any] | None = None
+        qa_payload: dict[str, Any] | None = None
         try:
-            if stats is None:
+            if selected_qa is not None:
+                qa_payload = build_block_qa(
+                    connection,
+                    source,
+                    build_config,
+                    selected_qa[0],
+                    work_dir,
+                    run_id=run_id,
+                    blocks_sha256=selected_qa[1],
+                )
+            elif stats is None:
                 stats = build_dataset(
                     connection,
                     source,
@@ -416,8 +554,19 @@ def main(argv: list[str] | None = None) -> int:
                     strict_chains=args.strict_chains,
                     forward=args.forward,
                     study=args.feature_study,
+                    block=None if selected_block is None else selected_block[0],
+                    excluded_blocks=() if selected_block is None else selected_block[1],
+                    block_sample_rate=args.block_sample_rate,
+                    blocks_sha256=None if selected_block is None else selected_block[2],
+                    allow_reserved=args.allow_reserved,
                 )
-                if cache_root is not None and dataset_key is not None and not args.profile and not args.forward:
+                if (
+                    cache_root is not None
+                    and dataset_key is not None
+                    and not args.profile
+                    and not args.forward
+                    and selected_block is None
+                ):
                     try:
                         _mark_dataset_cache(work_dir, dataset_key)
                         _store_dataset(cache_root, dataset_key, work_dir)
@@ -426,6 +575,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             connection.close()
             shutil.rmtree(temp_dir, ignore_errors=True)
+        if qa_payload is not None:
+            os.replace(work_dir, out_dir)
+            print(json.dumps(qa_payload, indent=2, sort_keys=True, default=str))
+            return 0
+        assert stats is not None
         if args.feature_study:
             # A fresh connection drops the build's temp tables before the coverage scans.
             study_temp = work_dir / ".study-tmp"
@@ -455,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 context_connection.close()
                 shutil.rmtree(study_temp, ignore_errors=True)
-        if args.profile or args.forward:
+        if args.profile or args.forward or selected_block is not None:
             os.replace(work_dir, out_dir)
             print(json.dumps(stats.to_dict(), indent=2, sort_keys=True, default=str))
             return 0

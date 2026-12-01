@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
@@ -29,14 +30,34 @@ from tpm_analytics.silver._duck import read_parquet, sql_string
 from tpm_analytics.silver.constants import OBSERVATION_ERA_CUTOFF
 from tpm_analytics.training.analog import create_analog_features
 from tpm_analytics.training.audits import (
+    SOURCE_ERA_SQL,
     duplicate_audit,
     scrape_gap_audit,
+    source_shift_audit,
     v2_chain_audit,
     v2_identity_audit,
 )
 from tpm_analytics.training.bands import JOURNEY_BANDS, ttd_band_case
+from tpm_analytics.training.blocks import (
+    EvalBlock,
+    canonical_reserved_blocks,
+    effective_exclusions,
+    validate_training_isolation,
+)
 from tpm_analytics.training.chains import ChainStats, build_chain_map
 from tpm_analytics.training.config import TrainingConfig
+from tpm_analytics.training.eval_block import (
+    BLOCK_AUDIT_COLUMNS,
+    BlockBuildContext,
+    block_snapshot_predicate,
+    block_source_filter,
+    check_block_era,
+    count_excluded_source_rows,
+    dataset_code_hash,
+    evaluate_block_qa,
+    write_block_qa_report,
+    write_eval_block_artifacts,
+)
 from tpm_analytics.training.features import AUDIT_COLUMNS, LABEL_COLUMNS, column_roles, feature_spec
 from tpm_analytics.training.identity import (
     LINK_TOLERANCE_SECONDS,
@@ -342,6 +363,11 @@ def _forward_columns(calendar_set: str, analog_offsets: tuple[int, ...] = ()) ->
     return tuple(dict.fromkeys((*AUDIT_COLUMNS, "eligible", "check_at", "check_lag_h", *spec.names)))
 
 
+def _block_columns(calendar_set: str, analog_offsets: tuple[int, ...] = ()) -> tuple[str, ...]:
+    """Training columns plus the source columns an evaluation block records."""
+    return tuple(dict.fromkeys((*_final_columns(calendar_set, analog_offsets), *BLOCK_AUDIT_COLUMNS)))
+
+
 def _create_views(
     connection: duckdb.DuckDBPyConnection,
     source_sql: str,
@@ -351,8 +377,28 @@ def _create_views(
     analog_offsets: tuple[int, ...] = (),
     strict_chains: bool = False,
     forward: bool = False,
+    block: EvalBlock | None = None,
+    excluded_blocks: tuple[EvalBlock, ...] = (),
+    block_sample_rate: float = 1.0,
+    block_observed_end: datetime | None = None,
 ) -> ChainStats:
-    """Create the sampled, chained and labelled DuckDB views."""
+    """Create the sampled, chained and labelled DuckDB views.
+
+    ``block`` builds one pre-registered evaluation block instead of the training splits: the same
+    chains, features and labels, computed over every earlier row of the block's departures, with
+    only the block's own population kept as snapshots (``split`` is the block name).
+    """
+    if block is not None and forward:
+        raise DatasetError("an evaluation block cannot be combined with the forward build")
+    if block is not None and analog_offsets:
+        raise DatasetError("evaluation blocks do not support the analog-departure family")
+    if block is not None and not 0 < block_sample_rate <= 1:
+        raise DatasetError("the block sample rate must be in (0, 1]")
+    if block is not None:
+        block.validate()
+        for other in excluded_blocks:
+            other.validate()
+    effective_block_end = None if block is None else (block_observed_end or block.observed_end)
     splits = config.splits
     protocol = config.protocol
     label = config.label
@@ -374,6 +420,19 @@ def _create_views(
         if forward
         else f"departure_date <= DATE '{splits.test_end.isoformat()}'"
     )
+    unpriced_filter = f"departure_date <= DATE '{splits.test_end.isoformat()}'"
+    block_select = ""
+    if block is not None:
+        assert effective_block_end is not None
+        departure_filter = block_source_filter(
+            block,
+            excluded_blocks,
+            label.max_hours_to_departure,
+            label.check_window_hours[1],
+            observed_end=effective_block_end,
+        )
+        unpriced_filter = departure_filter
+        block_select = "source_profile,"
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP VIEW base_all AS
@@ -402,6 +461,7 @@ def _create_views(
             scrapes_per_route_day_final,
             schema_version,
             journey_id,
+            {block_select}
             {series_key_sql()} AS series_key,
             date_diff('second', observed_at, departure_planned) / 3600.0 AS hours_to_departure,
             {route_day_hash_expr} AS route_day_hash
@@ -434,19 +494,40 @@ def _create_views(
             f"OR journey_id IS NOT NULL"
         )
     )
-    era_rows = _scalar(
-        connection,
-        f"""
-        SELECT count(*) FROM {source_sql}
-        WHERE observed_at < departure_planned
-          AND ({era_window})
-          AND ({era_violation})
-        """,
-    )
-    if era_rows:
-        raise DatasetError(f"{era_rows} era-invalid rows fall inside the {'forward' if forward else 'baseline'} window")
+    if block is None:
+        era_rows = _scalar(
+            connection,
+            f"""
+            SELECT count(*) FROM {source_sql}
+            WHERE observed_at < departure_planned
+              AND ({era_window})
+              AND ({era_violation})
+            """,
+        )
+        if era_rows:
+            raise DatasetError(
+                f"{era_rows} era-invalid rows fall inside the {'forward' if forward else 'baseline'} window"
+            )
+    else:
+        assert effective_block_end is not None
+        check_block_era(
+            connection,
+            source_sql,
+            block,
+            excluded_blocks,
+            label.max_hours_to_departure,
+            label.check_window_hours[1],
+            observed_end=effective_block_end,
+            error_type=DatasetError,
+        )
     threshold = max(1, round(config.sample.sample_rate * 10000))
-    if forward:
+    if block is not None:
+        block_threshold = max(1, round(block_sample_rate * 10000))
+        connection.execute(
+            f"CREATE OR REPLACE TEMP VIEW base_sampled_view AS SELECT * FROM base_all "
+            f"WHERE route_day_hash < {block_threshold}"
+        )
+    elif forward:
         forward_threshold = max(1, round(protocol.forward_sample_rate * 10000))
         connection.execute(
             f"CREATE OR REPLACE TEMP VIEW base_sampled_view AS SELECT * FROM base_all "
@@ -504,7 +585,7 @@ def _create_views(
         raise DatasetError(
             f"chain row map changed the panel row count: {base_rows} sampled rows, {chained_rows} chained rows"
         )
-    if not forward:
+    if not forward and block is None:
         connection.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE scrape_grid_all AS
@@ -599,7 +680,7 @@ def _create_views(
         WHERE schema_version = 2
           AND journey_id IS NOT NULL
           AND fare_lowest_eur IS NULL
-          AND departure_date <= DATE '{splits.test_end.isoformat()}'
+          AND {unpriced_filter}
           AND observed_at < departure_planned
         """
     )
@@ -856,6 +937,22 @@ def _create_views(
             """
         )
         phase_started = _phase("check and label views", phase_started)
+        split_case = (
+            f"""CASE
+                    WHEN chain_departure_date <= DATE '{splits.train_end.isoformat()}' THEN 'train'
+                    WHEN chain_departure_date BETWEEN DATE '{splits.validation_select_start.isoformat()}'
+                        AND DATE '{splits.validation_select_end.isoformat()}' THEN 'validation_select'
+                    WHEN chain_departure_date BETWEEN DATE '{splits.validation_calibrate_start.isoformat()}'
+                        AND DATE '{splits.validation_calibrate_end.isoformat()}' THEN 'validation_calibrate'
+                    WHEN chain_departure_date BETWEEN DATE '{splits.test_start.isoformat()}'
+                        AND DATE '{splits.test_end.isoformat()}' THEN 'test'
+                    ELSE NULL
+                END"""
+            if block is None
+            else (
+                f"CASE WHEN {block_snapshot_predicate(block, observed_end=effective_block_end)} THEN '{block.name}' END"
+            )
+        )
         connection.execute(
             """
             CREATE OR REPLACE TEMP VIEW coverage_events AS
@@ -988,16 +1085,7 @@ def _create_views(
                 END AS crossed_and_came_back,
                 {ttd_band_case("hours_to_departure")} AS ttd_band,
                 {berlin_week_sql("observed_at")} AS observation_week,
-                CASE
-                    WHEN chain_departure_date <= DATE '{splits.train_end.isoformat()}' THEN 'train'
-                    WHEN chain_departure_date BETWEEN DATE '{splits.validation_select_start.isoformat()}'
-                        AND DATE '{splits.validation_select_end.isoformat()}' THEN 'validation_select'
-                    WHEN chain_departure_date BETWEEN DATE '{splits.validation_calibrate_start.isoformat()}'
-                        AND DATE '{splits.validation_calibrate_end.isoformat()}' THEN 'validation_calibrate'
-                    WHEN chain_departure_date BETWEEN DATE '{splits.test_start.isoformat()}'
-                        AND DATE '{splits.test_end.isoformat()}' THEN 'test'
-                    ELSE NULL
-                END AS split,
+                {split_case} AS split,
                 check_at AS label_window_end,
                 date_diff('second', observed_at, future_last_observed_at) / 3600.0 AS future_span_h,
                 CAST(TRUE AS BOOLEAN) AS fare_available
@@ -1112,15 +1200,18 @@ def _create_views(
             "SELECT min(departure_date), max(departure_date) FROM panel_features WHERE split IS NOT NULL"
         ).fetchone()
         if date_range is None or date_range[0] is None or date_range[1] is None:
+            if block is not None:
+                raise DatasetError(f"block {block.name} has no snapshots; check the window and the source build")
             raise DatasetError("no rows fall inside the configured splits")
         calendar.register_calendar(connection, date_range[0], date_range[1])
         calendar.register_route_states(connection, "panel_features")
         connection.execute(
             f"CREATE OR REPLACE TEMP VIEW panel_calendar AS {calendar.route_calendar_sql('panel_features')}"
         )
+        missing_where = "calendar_missing AND split IS NOT NULL" if block is not None else "calendar_missing"
         missing = _scalar(
             connection,
-            "SELECT count(*) FROM panel_calendar WHERE calendar_missing",
+            f"SELECT count(*) FROM panel_calendar WHERE {missing_where}",
         )
         if missing:
             raise DatasetError(f"{missing} panel rows have no calendar coverage")
@@ -1130,6 +1221,44 @@ def _create_views(
         if forward
         else (label.min_hours_to_departure, label.max_hours_to_departure)
     )
+    if block is not None:
+        connection.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE block_chain_eras AS
+            SELECT chain_id, {SOURCE_ERA_SQL} AS era, min(observed_at) AS first_at
+            FROM base_chained
+            GROUP BY 1, 2
+            """
+        )
+        try:
+            connection.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE sampled AS
+                SELECT
+                    q.*,
+                    EXISTS (
+                        SELECT 1 FROM block_chain_eras e
+                        WHERE e.chain_id = q.chain_id AND e.era <> q.source_era AND e.first_at < q.observed_at
+                    ) AS history_crosses_source,
+                    (
+                        SELECT e.era
+                        FROM block_chain_eras e
+                        WHERE e.chain_id = q.chain_id AND e.first_at < q.observed_at
+                        ORDER BY e.first_at, e.era
+                        LIMIT 1
+                    ) AS history_first_era
+                FROM (
+                    SELECT p.*, {SOURCE_ERA_SQL} AS source_era
+                    FROM panel_calendar p
+                    WHERE p.hours_to_departure BETWEEN {hours_min} AND {hours_max}
+                      AND p.split IS NOT NULL
+                ) q
+                """
+            )
+        finally:
+            connection.execute("DROP TABLE IF EXISTS block_chain_eras")
+        _phase("features and block panel", phase_started)
+        return chain_stats
     connection.execute(
         f"CREATE OR REPLACE TEMP TABLE sampled AS SELECT * FROM panel_calendar "
         f"WHERE hours_to_departure BETWEEN {hours_min} AND {hours_max}"
@@ -1732,6 +1861,7 @@ def _profile(
         "chain": chain_stats.to_dict(),
         "chain_v2": v2_chain_audit(connection, source_sql, strict=chain_stats.strict),
         "v2_identity": v2_identity_audit(connection, source_sql),
+        "source_shift": source_shift_audit(connection, source_sql, baseline_end=config.splits.test_end.isoformat()),
         "duplicates": duplicate_audit(connection),
         "scrape_gap": scrape_gap_audit(connection),
         "headroom": [
@@ -1872,6 +2002,36 @@ def _quality_gates(
             )
 
 
+def build_block_qa(
+    connection: duckdb.DuckDBPyConnection,
+    source: SourceSpec,
+    config: TrainingConfig,
+    block: EvalBlock,
+    out_dir: Path,
+    *,
+    run_id: str,
+    blocks_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a block's daily scrape QA and maturity without reading any fare or label."""
+    git_sha, git_dirty, git_untracked = _git_state()
+    _validate_source_schema(connection, source)
+    source_sql = read_parquet(source.glob, union_by_name=False)
+    if _source_count(connection, source_sql) == 0:
+        raise DatasetError(f"source {source.label} contains no rows")
+    qa_result = evaluate_block_qa(connection, source_sql, block, check_max_hours=config.label.check_window_hours[1])
+    return write_block_qa_report(
+        out_dir.resolve(),
+        block=block,
+        qa_result=qa_result,
+        blocks_sha256=blocks_sha256,
+        source_label=source.label,
+        source_build_id=source.build_id,
+        source_manifest_sha256=source.manifest_sha256,
+        run_id=run_id,
+        provenance={"git_sha": git_sha, "git_dirty": git_dirty, "git_untracked": list(git_untracked)},
+    )
+
+
 def build_dataset(
     connection: duckdb.DuckDBPyConnection,
     source: SourceSpec,
@@ -1885,6 +2045,12 @@ def build_dataset(
     strict_chains: bool = False,
     forward: bool = False,
     study: bool = False,
+    block: EvalBlock | None = None,
+    excluded_blocks: tuple[EvalBlock, ...] = (),
+    block_sample_rate: float = 1.0,
+    blocks_sha256: str | None = None,
+    reserved_blocks: tuple[EvalBlock, ...] | None = None,
+    allow_reserved: bool = False,
 ) -> DatasetStats:
     """Build the panel, profile it and write the Parquet splits.
 
@@ -1892,6 +2058,15 @@ def build_dataset(
     are outside the default allowlist under the ``candidate_feature`` role. A normal build only
     carries its active feature set.
     """
+    if block is None:
+        if forward and config.protocol.forward_end.isoformat() >= OBSERVATION_ERA_CUTOFF[:10]:
+            raise DatasetError(
+                "forward window must end before the v2 cutover; "
+                "a post-cutover forward window cannot be a v1 forward cohort"
+            )
+        guard_blocks = canonical_reserved_blocks() if reserved_blocks is None else reserved_blocks
+        validate_training_isolation(guard_blocks, config, forward=forward, allow_reserved=allow_reserved)
+
     # Provenance is the checkout state when the build starts, not when it happens to finish.
     git_sha, git_dirty, git_untracked = _git_state()
     started = time.perf_counter()
@@ -1919,6 +2094,53 @@ def build_dataset(
         if source_rows == 0:
             raise DatasetError(f"source {source.label} contains no rows")
 
+        qa_result = None
+        excluded_source = 0
+        effective_excluded = excluded_blocks
+        if block is not None:
+            block.validate()
+            for other in excluded_blocks:
+                other.validate()
+            if block.role == "reserved" and not allow_reserved:
+                raise DatasetError(
+                    f"block {block.name} is reserved: pass allow_reserved=True only for the scored final run"
+                )
+            guard_blocks = canonical_reserved_blocks() if reserved_blocks is None else reserved_blocks
+            effective_excluded = effective_exclusions(
+                block,
+                {item.name: item for item in (block, *excluded_blocks)},
+                canonical=guard_blocks,
+            )
+            qa_result = evaluate_block_qa(
+                connection, source_sql, block, check_max_hours=config.label.check_window_hours[1]
+            )
+            if block.role == "reserved":
+                if not qa_result.labels_complete:
+                    raise DatasetError(
+                        f"reserved block {block.name} is not mature yet: source ends at "
+                        f"{qa_result.source_max_observed_at}, need >= {qa_result.effective_label_end.isoformat()}"
+                    )
+                if qa_result.qa is not None and not qa_result.qa["passes"]:
+                    raise DatasetError(
+                        f"reserved block {block.name} failed its QA gate "
+                        f"({qa_result.qa['passing_days']}/{qa_result.qa['min_passing_days']} passing days); "
+                        "outcomes are not materialised"
+                    )
+            excluded_source = count_excluded_source_rows(
+                connection,
+                source_sql,
+                block,
+                effective_excluded,
+                config.label.max_hours_to_departure,
+                config.label.check_window_hours[1],
+                observed_end=qa_result.effective_observed_end,
+            )
+            if excluded_source > 0:
+                raise DatasetError(
+                    f"block {block.name}: {excluded_source} source rows before label maturity "
+                    "fall inside an excluded reserved block"
+                )
+
         build_started = time.perf_counter()
         chain_stats = _create_views(
             connection,
@@ -1928,8 +2150,69 @@ def build_dataset(
             analog_offsets=analog_offsets,
             strict_chains=strict_chains,
             forward=forward,
+            block=block,
+            excluded_blocks=effective_excluded,
+            block_sample_rate=block_sample_rate,
+            block_observed_end=None if qa_result is None else qa_result.effective_observed_end,
         )
         build_started = _phase("dataset views", build_started)
+        if block is not None:
+            assert qa_result is not None
+            block_columns = _block_columns(calendar_set, analog_offsets)
+            missing = set(block_columns) - {
+                row[0] for row in connection.execute("DESCRIBE SELECT * FROM sampled").fetchall()
+            }
+            if missing:
+                raise DatasetError(f"block panel is missing columns: {sorted(missing)}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            digest = _content_digest(connection, block.name, block_columns)
+            temp_peak_bytes = temp_sampler.stop() if temp_sampler is not None else 0
+            ctx = BlockBuildContext(
+                block=block,
+                excluded_blocks=effective_excluded,
+                qa_result=qa_result,
+                excluded_source_rows=excluded_source,
+                block_sample_rate=block_sample_rate,
+                block_threshold=max(1, round(block_sample_rate * 10000)),
+                blocks_sha256=blocks_sha256,
+                columns=block_columns,
+                spec=spec,
+                calendar_set=calendar_set,
+                strict_chains=strict_chains,
+                chain_stats=chain_stats,
+                config=config,
+                source_label=source.label,
+                source_build_id=source.build_id,
+                source_manifest_sha256=source.manifest_sha256,
+                source_rows=source_rows,
+                source_inventory=_source_inventory(connection, source),
+                run_id=run_id,
+                provenance={"git_sha": git_sha, "git_dirty": git_dirty, "git_untracked": list(git_untracked)},
+                git_end=_git_state(),
+                uv_lock_sha256=_lock_sha256(),
+                started=started,
+                temp_peak_bytes=temp_peak_bytes,
+                temp_sampled=temp_sampler is not None,
+                peak_rss_kb=_peak_rss_kb(),
+                threads=threads,
+                cli_argv=cli_argv,
+                duckdb_settings=_duckdb_settings(connection),
+                content_digest=digest,
+            )
+            rows, manifest = write_eval_block_artifacts(connection, ctx, out_dir, error_type=DatasetError)
+            summary = manifest["summary"]
+            return DatasetStats(
+                run_id=run_id,
+                rows=rows,
+                labelled_rows=summary["labelled"] if block.role == "development" else 0,
+                series=summary["series"],
+                route_days=summary["route_days"],
+                splits=(),
+                duration_seconds=manifest["runtime_seconds"],
+                temp_peak_bytes=temp_peak_bytes,
+                warnings=tuple(manifest["warnings"]),
+                profile={"eval_block": manifest},
+            )
 
         columns = (
             _forward_columns(calendar_set, analog_offsets) if forward else _final_columns(calendar_set, analog_offsets)
@@ -2171,6 +2454,7 @@ def build_dataset(
             "git_dirty_end": git_dirty_end,
             "git_untracked_end": list(git_untracked_end),
             "uv_lock_sha256": _lock_sha256(),
+            "dataset_code_sha256": dataset_code_hash(),
             "cli_argv": list(cli_argv or ()),
             "threads": threads,
             "duckdb_settings": _duckdb_settings(connection),

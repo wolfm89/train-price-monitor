@@ -204,6 +204,19 @@ v2-only and mixed-schema input.
   `check_lag_h`) and no label or check-fare columns. The smoke build uses a 5 % route-day sample
   (`protocol.forward.sample_rate`) because the all-route build exceeds the memory ceiling.
   `--score-forward PATH` smoke-scores it with the 14 September refit; no labels or metrics.
+- **Evaluation blocks** (`config/eval-blocks.json`, `training/blocks.py`, `training/eval_block.py`)
+  stay separate from `training.json` and never feed training, selection, calibration or thresholds.
+  - **Reserved blocks (`v1-forward`, `nav-1202`):** do not edit after registration or read outcomes
+    before the scored 7b run; `test_registered_blocks_are_pinned` pins their canonical SHA-256.
+    Outcome-free pre-read corrections go in `amendments`.
+  - **Isolation:** every CLI mode and `build_dataset` enforce the canonical reserved blocks (even
+    with a custom `--blocks` file); `--forward` and `--score-forward` refuse reserved overlap
+    without `--allow-reserved`. Same-schema/source blocks must keep a 28 h margin through
+    `qa.extend_until`, and block builds must leave training splits byte-identical.
+  - **Modes:** `--block-qa NAME` checks daily silver target-scrapes, continuous cross-midnight gaps,
+    window extension and maturity without reading outcomes. `--eval-block NAME` builds one block
+    and stops (refusing training/study/forward/calendar overrides); reserved builds require
+    `--allow-reserved`, passing QA and `labels_complete`.
 - The automatic dataset cache lives in `artifacts/.cache/datasets` and is keyed by config, source
   build/manifest identity, strict-chain mode, dataset-code hash and a clean tree. Use
   `--no-dataset-cache` for an independent build; reuse verifies every split, profile and column-role

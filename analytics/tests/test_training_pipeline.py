@@ -168,6 +168,8 @@ def _row(
         "scrapes_per_route_day_final": 8,
         "schema_version": 1,
         "journey_id": None,
+        "source_profile": "dbweb",
+        "load_factor": None,
     }
     row.update(overrides)
     return row
@@ -199,6 +201,8 @@ def _write_silver(path: Path, rows: list[dict[str, object]]) -> None:
             ("scrapes_per_route_day_final", pa.int32()),
             ("schema_version", pa.int32()),
             ("journey_id", pa.string()),
+            ("source_profile", pa.string()),
+            ("load_factor", pa.string()),
         ]
     )
     pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
@@ -943,6 +947,7 @@ def test_analog_departure_match_uses_berlin_local_time_across_dst(tmp_path: Path
                 config,
                 out,
                 run_id=f"dst-{label}",
+                reserved_blocks=(),
             )
             row = connection.execute(
                 "SELECT analog_d1_price_ratio FROM read_parquet(?) "
@@ -1784,6 +1789,7 @@ def test_post_cutover_v1_row_in_a_split_fails(tmp_path: Path) -> None:
                 load_config(config_path),
                 tmp_path / "run-post-cutover-v1",
                 run_id="post-cutover-v1",
+                reserved_blocks=(),
             )
     finally:
         connection.close()
@@ -7201,6 +7207,8 @@ def test_cli_profile_and_full_run(tmp_path: Path) -> None:
     assert "average precision" in report_text
     assert "| split | rows | series | chains |" in report_text
     assert "| split | TTD band | labelled rows | censored |" in report_text
+    assert "### Source shift" in report_text
+    assert "Only one source era is present" in report_text
     manifest_json = json.loads((run_out / "manifest.json").read_text())
     assert manifest_json["evaluation_on_test"] is False
     assert "test" not in manifest_json["model"]
