@@ -69,6 +69,8 @@ exhausted a 17.6 GB VM.
   example `analytics-stack.ts`).
 - Commits use a short imperative subject, for example `Add price alert threshold validation`.
   Pre-commit hooks must pass before committing.
+- Never reference internal plan numbering, roadmap steps, PR sequence labels or review finding IDs
+  in filenames, code, comments, tests, docs, commit messages or PR descriptions.
 
 ## Non-negotiable guardrails
 

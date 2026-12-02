@@ -128,7 +128,7 @@ v2-only and mixed-schema input.
   tests the week after; purge on `label_window_end`, never on `snapshot_at`. The recipe is frozen
   on development folds and refitted on evaluation folds without selection. Evaluation and
   sparse-era folds are scored only with `--evaluate-test`; the scored blocks go in the manifest and
-  the parent-plan ledger. A series may span a backtest cutoff because labels are purged and features
+  the evaluation ledger. A series may span a backtest cutoff because labels are purged and features
   are past-only. The static `splits` block still bounds the panel at `test_end`; it is not used
   for backtest scoring. `--feature-study` builds the superset panel and runs the fixed development-fold arms; it refuses `--evaluate-test` and never reads an evaluation or sparse-era fold. The study requires `--forward-availability`; the keep decision uses the measured forward-set analog availability, not the grid upper bound. `--cache-dir` resumes completed folds and the frozen recipe by config, dataset digest and fit-code hash;
   checkpoints hold report state plus the fitted model and calibrator that permutation importance
@@ -172,42 +172,34 @@ v2-only and mixed-schema input.
   clipped to `[1e-6, 1 - 1e-6]`. Per-headroom tables use the selected calibrator at each headroom;
   the per-headroom isotonic is a diagnostic column. The static path keeps its three legacy
   methods and its 1e-3 output clip; its split digests, validation predictions, `calibration.csv`
-  and headline metrics stay identical to `pr4-final`, while new config fields change the recorded
+  and headline metrics stay identical to the static-split legacy baseline, while new config fields change the recorded
   config hash. The base-rate/logistic candidate tables and the paired-vs-logistic interval are not
   pinned because the later selection step upgraded those candidates.
-- **Thresholds.** One per headroom x TTD band on the calibration block's out-of-fold scores: the
-  highest recall whose one-sided 95 % Wilson lower bound on precision is at least
-  `threshold_precision_floor` with at least `threshold_min_alerts` (30) alerts. A cell with no
-  qualifying point does not alert. Pooled precision and recall use each row's own fold and cell
-  threshold; never substitute the mean threshold. The test-side hold rate uses point-estimate
-  precision; report the development and evaluation rates. The Wilson bound is nominal under
-  departure-date correlation; state the design effect and treat the hold rate as descriptive. Cells
-  with fewer than 100 test alerts or under 5 % recall are nominal only. Cell rows relabel every test
-  row at the cell's headroom; the pooled cell-threshold figure uses the assigned headroom.
-  `threshold_min_alerts` is backtest-only; the static path does not enforce it.
-- **Decision value and importance.** Decision value uses the primary 20-28 h `check_at` and
-  compares the alert policy with waiting (the current product, primary) and booking now, plus a
-  random alert, both perfect-breach oracles and perfect timing. The euro means are per
-  snapshot-row, not per journey; no alert means waiting for the next day's check. Near departure
-  the policy is roughly break-even against booking now at low headroom and loses several euros at
-  20-30 % headroom; the oracle and lift columns are point estimates. Grouped permutation importance
-  uses each development fold's own model and calibrator on a date-stratified sample of the pooled
-  test blocks; permutation is global across dates. Families live in `features.py`, every feature
-  belongs to exactly one, and the `limit` family is the label's own headroom parameter.
+- **Thresholds (`training/statistics.py`).** Per headroom x TTD band on calibration OOF scores:
+  design-effect Wilson `t(G - 1)` bound (`n_eff = alerts / deff`, Kish ANOVA ICC floored by cell
+  ICC, `threshold_min_alerts = 30` per fold), recorded in `Recipe.rule_settings["threshold_bound"]`.
+  A cell needs `>= ceil(threshold_min_fold_fraction * folds)` qualifying folds (3 of 4 evaluation)
+  and `>= threshold_min_dates` (10) distinct calibration dates; non-operating cells never alert.
+  Headline hold rate is substantive (`>= 100` alerts, `>= 5 %` recall); thin cells, nominal
+  comparison, cells lost and assigned-headroom alert share / band coverage are reported alongside.
+  The static path stays unchanged.
+- **Decision value, calibration and importance.** Decision value reports per-row and per-chain
+  (first alerting snapshot per chain in band) euros, paired date-clustered lift CIs and descriptive
+  perfect oracles. Calibration cells include bin counts, prevalence and descriptive ECE (outputs
+  strictly in `(0, 1)`). Grouped permutation importance reports date-weighted global and within-date
+  deltas (skipping date-constant features) with Student-t and cluster-bootstrap intervals.
 - **Early stopping.** HGB holds out the last 7 days of the fold's training rows by `snapshot_at`,
-  stops at the first plateau (50 iterations without a 1e-4 gain over the running best), and refits
-  on all training rows with the best iteration at that point. Probe-training rows whose
-  `label_window_end` crosses the holdout boundary are purged. The holdout never touches
-  calibration. The cap is the recipe's `max_iter` (at most 400); record `hit_cap`, `probe_rows`
-  and `purged_probe_rows` per fold.
-- `--forward` builds the unscored forward Parquet with grid columns (`eligible`, `check_at`,
-  `check_lag_h`) and no label or check-fare columns. The smoke build uses a 5 % route-day sample
-  (`protocol.forward.sample_rate`) because the all-route build exceeds the memory ceiling.
-  `--score-forward PATH` smoke-scores it with the 14 September refit; no labels or metrics.
+  stops at the first plateau (50 iterations without a 1e-4 gain), refits on all training rows
+  with the best iteration (cap 400), and purges probe-training rows crossing the holdout boundary.
+- **Forward and block scoring (`training/scoring.py`).** `--forward` / `--score-forward` stay the
+  unscored 5 % smoke path. `--score-block PATH` fits the forward fold, applies the frozen per-cell
+  threshold table (`threshold_table_sha256`), verifies input hash and feature spec, refuses
+  reserved blocks without `--allow-reserved` and v2 models on schema-1 blocks, and writes
+  `forward_eval.json` + `forward_predictions.parquet`.
 - **Evaluation blocks** (`config/eval-blocks.json`, `training/blocks.py`, `training/eval_block.py`)
   stay separate from `training.json` and never feed training, selection, calibration or thresholds.
   - **Reserved blocks (`v1-forward`, `nav-1202`):** do not edit after registration or read outcomes
-    before the scored 7b run; `test_registered_blocks_are_pinned` pins their canonical SHA-256.
+    before the final scored forward run; `test_registered_blocks_are_pinned` pins their canonical SHA-256.
     Outcome-free pre-read corrections go in `amendments`.
   - **Isolation:** every CLI mode and `build_dataset` enforce the canonical reserved blocks (even
     with a custom `--blocks` file); `--forward` and `--score-forward` refuse reserved overlap
