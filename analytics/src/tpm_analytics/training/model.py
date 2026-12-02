@@ -43,6 +43,7 @@ from tpm_analytics.training.config import MODEL_NAMES, TrainingConfig
 from tpm_analytics.training.features import BOOLEAN, CATEGORICAL, FeatureSpec
 from tpm_analytics.training.identity import berlin_week_sql
 from tpm_analytics.training.labels import breach, cents
+from tpm_analytics.training.statistics import paired_lift_ci, per_chain_decision_metrics
 
 Array = NDArray[Any]
 
@@ -753,7 +754,7 @@ def fit_candidate(
         if headroom_index in selected:
             refit_monotonic[selected.index(headroom_index)] = -1
         if config.protocol.kind == "static_split":
-            # The static legacy path is the pr4-final regression pin: keep its original
+            # The static legacy path is a regression pin: keep its original
             # max-iteration HGB fit and do not apply the backtest early-stopping rule.
             estimator = _hgb_settings(
                 {
@@ -1622,9 +1623,22 @@ def _ttd_array(data: TabularData) -> Array:
     return _band_labels(hours, HEADLINE_BANDS).astype(str)
 
 
-def _calibration_stats(y: Array, probabilities: Array, bins: int) -> dict[str, float | None]:
-    """Return logistic calibration slope/intercept and expected calibration error."""
-    clipped = np.clip(probabilities, 1e-9, 1.0 - 1e-9)
+def _calibration_stats(y: Array, probabilities: Array, bins: int) -> dict[str, Any]:
+    """Return logistic calibration slope/intercept, descriptive ECE, bin counts and prevalence."""
+    raw = np.asarray(probabilities, dtype=np.float64)
+    if len(y) == 0:
+        return {
+            "slope": None,
+            "intercept": None,
+            "ece": None,
+            "ece_descriptive": True,
+            "prevalence": None,
+            "bins_used": 0,
+            "bin_counts": [],
+            "min_probability": None,
+            "max_probability": None,
+        }
+    clipped = np.clip(raw, 1e-9, 1.0 - 1e-9)
     slope: float | None = None
     intercept: float | None = None
     if len(np.unique(y)) == 2 and len(np.unique(clipped)) > 1:
@@ -1637,7 +1651,17 @@ def _calibration_stats(y: Array, probabilities: Array, bins: int) -> dict[str, f
     predicted, observed, counts = _calibration_curve(y, clipped, bins)
     total = float(counts.sum())
     ece = float(np.sum(counts / total * np.abs(predicted - observed))) if total > 0 else None
-    return {"slope": slope, "intercept": intercept, "ece": ece}
+    return {
+        "slope": slope,
+        "intercept": intercept,
+        "ece": ece,
+        "ece_descriptive": True,
+        "prevalence": float(np.mean(y)),
+        "bins_used": len(counts),
+        "bin_counts": [int(count) for count in counts],
+        "min_probability": float(np.min(raw)),
+        "max_probability": float(np.max(raw)),
+    }
 
 
 def _bootstrap_replicate(
@@ -1659,8 +1683,8 @@ def _bootstrap_replicate(
     true_positive = int(np.sum(predicted & (yy == 1)))
     false_positive = int(np.sum(predicted & (yy == 0)))
     false_negative = int(np.sum(~predicted & (yy == 1)))
-    precision = true_positive / max(true_positive + false_positive, 1)
-    recall = true_positive / max(true_positive + false_negative, 1)
+    precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) > 0 else np.nan
+    recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) > 0 else np.nan
     return (
         brier,
         float(log_loss(yy, pp, labels=[0, 1])),
@@ -1819,6 +1843,8 @@ def _decision_row(
     replicates: int,
     seed: int,
     labels: Array | None = None,
+    chain_id: Array | None = None,
+    snapshot_at: Array | None = None,
 ) -> dict[str, Any]:
     """One decision-value row for an alert mask and a set of check prices.
 
@@ -1843,16 +1869,31 @@ def _decision_row(
         "cost_of_waiting_pct": float(np.sum(saving) / np.sum(price)),
         "ci_saving_vs_wait_eur": _cluster_mean_ci(saving_vs_wait, groups, replicates, seed),
         "ci_saving_vs_book_eur": _cluster_mean_ci(saving_vs_book, groups, replicates, seed + 1),
+        "ci_lift_vs_random_eur": paired_lift_ci(saving, alert, groups, replicates=replicates, seed=seed + 2),
     }
     if headroom_pct is not None:
         row["headroom_pct"] = int(headroom_pct)
     if labels is not None:
         truth = np.asarray(labels, dtype=np.int8)
         perfect = truth == 1
+        row["oracles_descriptive"] = True
         row["perfect_breach_rows"] = int(perfect.sum())
         row["perfect_breach_vs_wait_eur"] = float(np.mean(np.where(perfect, saving, 0.0)))
         row["perfect_breach_vs_book_eur"] = float(np.mean(-np.where(perfect, 0.0, saving)))
         row["perfect_timing_vs_book_eur"] = float(np.mean(np.maximum(-saving, 0.0)))
+    if chain_id is not None and snapshot_at is not None:
+        row.update(
+            per_chain_decision_metrics(
+                chain_id=chain_id,
+                snapshot_at=snapshot_at,
+                price=price,
+                saving=saving,
+                alert=alert,
+                groups=groups,
+                replicates=replicates,
+                seed=seed,
+            )
+        )
     return row
 
 

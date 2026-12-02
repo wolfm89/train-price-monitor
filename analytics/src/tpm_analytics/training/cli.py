@@ -36,6 +36,7 @@ from tpm_analytics.training.dataset import DatasetStats, SplitStats, _git_state,
 from tpm_analytics.training.eval_block import dataset_code_hash
 from tpm_analytics.training.features import CALENDAR_SETS, FeatureSpec, feature_spec, study_feature_spec
 from tpm_analytics.training.report import write_report
+from tpm_analytics.training.scoring import resolve_block_artifact, score_eval_block, validate_block_for_scoring
 from tpm_analytics.training.sources import resolve_source
 from tpm_analytics.training.study import (
     coverage_profile,
@@ -89,6 +90,13 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="score an unscored forward Parquet with the forward fold; no labels or metrics",
+    )
+    parser.add_argument(
+        "--score-block",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="score a labelled --eval-block output with the forward fold and per-cell thresholds",
     )
     parser.add_argument(
         "--cache-dir",
@@ -149,6 +157,7 @@ def _select_block(args: argparse.Namespace, config: TrainingConfig) -> tuple[Eva
         "--feature-study": args.feature_study,
         "--evaluate-test": args.evaluate_test,
         "--score-forward": args.score_forward is not None,
+        "--score-block": args.score_block is not None,
         "--cache-dir": args.cache_dir is not None,
         "--forward-availability": args.forward_availability is not None,
         "--calendar-features": args.calendar_features is not None,
@@ -181,6 +190,7 @@ def _select_block_qa(args: argparse.Namespace, config: TrainingConfig) -> tuple[
         "--feature-study": args.feature_study,
         "--evaluate-test": args.evaluate_test,
         "--score-forward": args.score_forward is not None,
+        "--score-block": args.score_block is not None,
         "--cache-dir": args.cache_dir is not None,
         "--forward-availability": args.forward_availability is not None,
         "--calendar-features": args.calendar_features is not None,
@@ -402,9 +412,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--feature-study is development-only; do not combine it with --evaluate-test")
             if config.protocol.kind != "backtest":
                 raise ValueError("--feature-study requires the backtest config")
-            if args.profile or args.forward or args.score_forward is not None or args.cache_dir is not None:
+            if (
+                args.profile
+                or args.forward
+                or args.score_forward is not None
+                or args.score_block is not None
+                or args.cache_dir is not None
+            ):
                 raise ValueError(
-                    "--feature-study cannot be combined with --profile, --forward, --score-forward or --cache-dir"
+                    "--feature-study cannot be combined with --profile, --forward, --score-forward, "
+                    "--score-block or --cache-dir"
                 )
             if args.calendar_features is not None:
                 raise ValueError("--feature-study fixes the calendar arms; do not pass --calendar-features")
@@ -424,9 +441,10 @@ def main(argv: list[str] | None = None) -> int:
             and args.eval_block is None
             and not args.forward
             and args.score_forward is None
+            and args.score_block is None
             and args.block_qa is None
         ):
-            raise ValueError("--allow-reserved requires --eval-block, --forward or --score-forward")
+            raise ValueError("--allow-reserved requires --eval-block, --forward, --score-forward or --score-block")
         selected_qa = _select_block_qa(args, config) if args.block_qa is not None else None
         selected_block = _select_block(args, config) if args.eval_block is not None else None
         if selected_block is None and selected_qa is None:
@@ -439,6 +457,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.score_forward is not None:
                 _check_forward_file_reserved(args.score_forward, reserved_blocks, allow_reserved=args.allow_reserved)
+            if args.score_block is not None:
+                if args.profile or args.forward or args.score_forward is not None:
+                    raise ValueError("--score-block cannot be combined with --profile, --forward or --score-forward")
+                if config.protocol.kind != "backtest":
+                    raise ValueError("--score-block requires a backtest config")
+                preflight_offsets = (
+                    config.features.analog_departure_offsets_days if config.features.analog_departures_enabled else ()
+                )
+                preflight_spec = feature_spec(config.calendar.feature_set, analog_offsets=preflight_offsets)
+                pq_path, mf_path = resolve_block_artifact(args.score_block)
+                _, validated_block = validate_block_for_scoring(
+                    pq_path,
+                    mf_path,
+                    preflight_spec,
+                    allow_reserved=args.allow_reserved,
+                    config=config,
+                    expected_fold=backtest_protocol.forward_fold(config.protocol).name,
+                )
+                if validated_block.role == "reserved" and not args.evaluate_test:
+                    raise ValueError(
+                        f"scoring reserved block {validated_block.name} requires --evaluate-test "
+                        "so evaluation-fold thresholds are used"
+                    )
         study_offsets = tuple(config.features.analog_departure_offsets_days)
         if args.feature_study:
             if args.forward_availability is None:
@@ -720,6 +761,24 @@ def main(argv: list[str] | None = None) -> int:
                     spec,
                     args.score_forward,
                 )
+            block_eval: dict[str, Any] | None = None
+            if args.score_block is not None:
+                block_eval = score_eval_block(
+                    work_dir,
+                    panel,
+                    config,
+                    result.recipe,
+                    spec,
+                    args.score_block,
+                    threshold_cells=(
+                        result.threshold_cells if args.evaluate_test else result.development_threshold_cells
+                    ),
+                    threshold_source_role=("evaluation" if args.evaluate_test else "development"),
+                    allow_reserved=args.allow_reserved,
+                    training_silver_build_id=dataset_manifest.get("silver_build_id"),
+                    cli_argv=tuple(sys.argv),
+                    threads=threads,
+                )
             total_seconds = round(time.perf_counter() - run_started, 3)
             runtime = {
                 "wall_seconds": total_seconds,
@@ -728,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
                 "original_build_seconds": original_build_seconds,
                 "fit_seconds": round(max(0.0, total_seconds - stats.duration_seconds), 3),
                 "peak_rss_kb": _peak_rss_kb(),
+                "cli_argv": list(sys.argv),
+                "threads": threads,
             }
             result.runtime_seconds = total_seconds
             result.peak_rss_kb = int(runtime["peak_rss_kb"])
@@ -747,6 +808,15 @@ def main(argv: list[str] | None = None) -> int:
                     "dataset_rows": stats.rows,
                     "dataset_reused": dataset_reused,
                     "dataset_cache_key": dataset_key,
+                    **(
+                        {
+                            "forward_eval": "forward_eval.json",
+                            "forward_eval_block": block_eval["eval_block"],
+                            "threshold_table_sha256": block_eval["threshold_table_sha256"],
+                        }
+                        if block_eval is not None
+                        else {}
+                    ),
                 }
             )
             print(json.dumps(summary, indent=2, sort_keys=True, default=str))

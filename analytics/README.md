@@ -430,8 +430,8 @@ checkpoint's `pkl_sha256` before reusing it. A dirty tree disables reuse. Delete
 directory to force a clean refit. Verify `pkl_sha256` before reuse; the hash ships in the same
 cache directory, so it proves integrity, not authenticity.
 
-A cache-free 5 % development run (`pr6-dev`) peaked at 6.30 GiB; an earlier twin reached 6.35 GiB;
-the final cold run (`pr6-final-r3`) reached 6.24 GiB. The dataset build sets the peak. Earlier cold
+A cache-free 5 % development run peaked at 6.30 GiB; an earlier twin reached 6.35 GiB;
+a cold full backtest run reached 6.24 GiB. The dataset build sets the peak. Earlier cold
 runs recorded 11.0-11.5 GiB under concurrent load, so measure the phase you care about. **6.6 GiB
 was the 5 % review ceiling**, not the 10 % target. The 10 % run measured 7.93 GiB peak RSS
 (6.35 GiB dataset, 7.93 GiB run); the 10 % profile measured 39.1 GiB peak temp. The 10 % gate is
@@ -447,40 +447,32 @@ fold. Every calibrator output is clipped to [1e-6, 1 - 1e-6]. The per-headroom t
 selected calibrator at each headroom; the old per-headroom isotonic is the `Brier isotonic`
 diagnostic column. The static path keeps its three legacy methods.
 
-Thresholds are chosen per headroom x TTD band on the calibration block's out-of-fold calibrated
-scores: the highest recall whose one-sided 95 % Wilson lower bound on precision is at least
-`report.threshold_precision_floor` (0.70) with at least `report.threshold_min_alerts` (30) alerts.
-A cell with no qualifying operating point does not alert. The report shows calibration-block and
-test precision/recall, the share of cells that held the floor on test (point-estimate precision;
-the development and evaluation rates are both reported), and precision at fixed recalls per band.
-The Wilson bound is **nominal**: it assumes independent rows, while alerts within a departure date
-share the same fare movement. The measured design effect is 1.4-3.2x, a boundary rule is expected
-to hold on roughly half of new cells, and a departure-date cluster bound should replace this at
-scale.
-Treat the hold rate as descriptive; cells with fewer than 100 test alerts or under 5 % recall are
-nominal only. Pooled precision and recall use each row's own fold and cell threshold; the
-intervals are conditional on the fitted thresholds. Cell rows relabel every test row at the cell's
-headroom; the pooled cell-threshold figure uses each row's assigned headroom.
-`threshold_min_alerts` is backtest-only; the static path uses the legacy global threshold and does
-not enforce a minimum alert count.
+Thresholds are chosen per headroom x TTD band on each fold's calibration OOF scores using a
+departure-date cluster-adjusted Wilson bound (`training/statistics.py`: Kish design effect from
+one-way binary ANOVA ICC, `n_eff = alerts / deff`, one-sided `t(G - 1)` critical value,
+`threshold_min_alerts = 30` per fold). A cell has an operating point only if it qualifies in at
+least `threshold_min_fold_fraction` (0.75, i.e. 3 of 4 evaluation folds) and spans at least
+`threshold_min_dates` (10) distinct calibration departure dates; nominal Wilson comparison and
+development floor trade-off (`30 / 50 / 100`) are recorded alongside it. Headline hold rate is
+substantive (`>= 100` test alerts and `>= 5 %` recall), with thin cells and assigned-headroom
+alert share / band coverage reported separately. Calibration cells include bin counts, prevalence
+and descriptive ECE (no probabilities at 0 or 1).
 
-Decision value uses the primary 20-28 h `check_at`: an alert means book now and no alert means
-wait one day. It reports the saving against waiting (the current product, primary) and against
-booking now, each with a departure-date cluster interval, a random alert at the same share, both
-perfect-breach oracles, perfect timing against booking now and the mean cost of waiting. Near
-departure the policy is roughly break-even against booking now at low headroom and loses several
-euros at 20-30 % headroom; the oracle columns are point estimates. Grouped permutation importance
-covers the configured feature families on the pooled development test blocks (the calendar family
-is empty when `calendar.feature_set` is `none`; the analog families are present only when the
-switch is on); the `limit` family is the label's own headroom parameter, not a market driver. The sample is allocated equally across all development departure dates, so
-the mean is date-weighted; permutation is global across dates. The date spread is reported next to
-the repeat spread; within-date permutation is a future refinement.
+Decision value uses the primary 20-28 h `check_at` and reports per-row and per-chain (first
+alerting snapshot per chain in the band) euros side by side against waiting (primary), booking now,
+random alerts with a paired date-clustered lift interval, and descriptive perfect oracles. Grouped
+permutation importance reports date-stratified global deltas and within-date deltas (only for
+features varying within a departure date; date-constant features are skipped), each with
+date-clustered Student-t and bootstrap intervals.
 
-`--forward` builds the unscored October-November forward Parquet (24 h-7 d, grid columns only, no
-labels or check fares). The smoke build uses a documented 5 % route-day sample because the
-all-route build exceeds the host memory ceiling; a later sample-scale run raises it for scoring.
-`--score-forward PATH` fits the 14 September forward fold, scores that Parquet and writes
-`forward_predictions.parquet` plus `forward_smoke.json`; it computes no labels or metrics.
+`--forward` builds the unscored October-November forward Parquet (24 h-7 d, 5 % route-day sample);
+`--score-forward PATH` smoke-scores it without labels or metrics.
+
+`--score-block PATH` scores a labelled `--eval-block` directory or Parquet using the frozen
+forward fold and a frozen one-value-per-cell threshold table (`training/scoring.py`), writing
+`forward_eval.json` and `forward_predictions.parquet`. It verifies the input SHA-256 and feature
+spec, excludes censored/unlabelled rows, rejects v2-trained models on schema-1 cohorts, and refuses
+reserved blocks without `--allow-reserved`.
 
 Evaluation blocks are pre-registered in `config/eval-blocks.json`, separate from `training.json`
 so they never affect training hashes or caches:

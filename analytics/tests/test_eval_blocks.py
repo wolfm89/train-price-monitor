@@ -205,7 +205,7 @@ def test_v2_block_uses_cross_era_history_and_records_provenance(tmp_path: Path) 
     assert summary["listing_fallback"]["share_of_unlisted"] == pytest.approx(0.5)
     assert summary["censoring"]
 
-    # Provenance parity for 7b-i.
+    # Provenance parity with block scoring.
     assert manifest["manifest_version"] == 1
     assert manifest["role"] == "development"
     assert manifest["labels_complete"] is True

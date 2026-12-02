@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import pickle
 import shutil
@@ -25,7 +26,7 @@ import pyarrow.parquet as pq
 from tpm_analytics.silver._duck import sql_string
 from tpm_analytics.training.bands import HEADLINE_BANDS, band_labels
 from tpm_analytics.training.config import MODEL_NAMES, FoldConfig, ProtocolConfig, TrainingConfig
-from tpm_analytics.training.dataset import DatasetError, _git_state
+from tpm_analytics.training.dataset import DatasetError, _git_state, _lock_sha256, _package_versions
 from tpm_analytics.training.features import BOOLEAN, CATEGORICAL, LABEL_COLUMNS, FeatureSpec, family_members
 from tpm_analytics.training.labels import breach
 from tpm_analytics.training.model import (
@@ -70,18 +71,32 @@ from tpm_analytics.training.protocol import (
     scored_folds,
 )
 from tpm_analytics.training.selection import select_outcome, selection_settings, table_sha256
+from tpm_analytics.training.statistics import (
+    cluster_cell_threshold,
+    cluster_cell_thresholds_for_floors,
+    cluster_mean_bootstrap_ci,
+    feature_varies_within_cluster,
+    student_t_ci,
+    within_cluster_permutation,
+)
 
 MIN_CELL_ROWS = 20
+THRESHOLD_FLOOR_CANDIDATES: tuple[int, ...] = (30, 50, 100)
 _LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ForwardScorer:
-    """The fitted model, calibrator and threshold used to score the forward set."""
+    """The fitted model, calibrator, climatology and legacy threshold used for forward scoring."""
 
     model: FittedModel
     calibrator: Any
     threshold: float
+    climatology: Any = None
+    train_rows: int = 0
+    train_positives: int = 0
+    calibrate_rows: int = 0
+    calibrate_positives: int = 0
 
 
 @dataclass(frozen=True)
@@ -181,6 +196,7 @@ class BacktestResult:
     development_pr_curves: list[dict[str, Any]] = field(default_factory=list)
     threshold_hold_rate: dict[str, Any] = field(default_factory=dict)
     development_threshold_hold_rate: dict[str, Any] = field(default_factory=dict)
+    development_floor_tradeoff: list[dict[str, Any]] = field(default_factory=list)
     development_decision_value: list[dict[str, Any]] = field(default_factory=list)
     importance: list[dict[str, Any]] = field(default_factory=list)
     warnings: tuple[str, ...] = ()
@@ -283,6 +299,7 @@ def fit_forward_scorer(
     )
     fold_config = replace(config, model=model_config, calibration=calibration_config)
     model = fit_candidate(recipe.model, train, spec, fold_config)
+    climatology = fit_climatology(train)
     hours_cal = _hours(calibrate)
     raw_cal = model.predict(calibrate)
     oof = _cross_fitted(
@@ -307,6 +324,11 @@ def fit_forward_scorer(
         model=model,
         calibrator=calibrator,
         threshold=threshold,
+        climatology=climatology,
+        train_rows=len(train),
+        train_positives=int(np.sum(train.y)),
+        calibrate_rows=len(calibrate),
+        calibrate_positives=int(np.sum(calibrate.y)),
     )
 
 
@@ -478,6 +500,18 @@ def select_recipe_bundle(
             "logistic_spline_knots": LOGISTIC_SPLINE_KNOTS,
             "calibration_epsilon": CALIBRATION_EPS,
             "wilson_z": WILSON_ONE_SIDED_Z,
+            "threshold_bound": {
+                "method": "design_effect_wilson_t",
+                "cluster": config.report.bootstrap_cluster,
+                "deff_source": "max_alert_cell_anova_icc_kish",
+                "critical_value": "student_t_one_sided",
+                "alpha": config.report.threshold_bound_alpha,
+                "min_alert_clusters": config.report.threshold_min_alert_clusters,
+                "min_fold_fraction": config.report.threshold_min_fold_fraction,
+                "min_dates": config.report.threshold_min_dates,
+                "min_alerts": config.report.threshold_min_alerts,
+                "min_alerts_unit": "per_fold",
+            },
         },
         selection_table=outcome.table,
     )
@@ -611,16 +645,49 @@ def fit_fold(
             mask = bands_cal == band
             if int(mask.sum()) == 0:
                 continue
-            cell_thresholds[(headroom, band)] = {
-                "headroom_pct": headroom,
-                "ttd_band": band,
-                **_cell_threshold(
+            cal_dates = calibrate.departure_date[mask]
+            nominal_entry = _cell_threshold(
+                y_cal[mask],
+                oof_headroom[mask],
+                recipe.threshold_floor,
+                recipe.threshold_min_alerts,
+            )
+            if fold.role == "development":
+                candidate_floors = tuple(sorted({*THRESHOLD_FLOOR_CANDIDATES, recipe.threshold_min_alerts}))
+                by_floor = cluster_cell_thresholds_for_floors(
                     y_cal[mask],
                     oof_headroom[mask],
+                    cal_dates,
+                    recipe.threshold_floor,
+                    candidate_floors,
+                    min_alert_clusters=config.report.threshold_min_alert_clusters,
+                    alpha=config.report.threshold_bound_alpha,
+                )
+                cluster_entry = by_floor[recipe.threshold_min_alerts]
+                entry: dict[str, Any] = {
+                    "headroom_pct": headroom,
+                    "ttd_band": band,
+                    **cluster_entry,
+                    "nominal": nominal_entry,
+                    "floor_candidates": {str(min_a): by_floor[min_a] for min_a in candidate_floors},
+                }
+            else:
+                cluster_entry = cluster_cell_threshold(
+                    y_cal[mask],
+                    oof_headroom[mask],
+                    cal_dates,
                     recipe.threshold_floor,
                     recipe.threshold_min_alerts,
-                ),
-            }
+                    min_alert_clusters=config.report.threshold_min_alert_clusters,
+                    alpha=config.report.threshold_bound_alpha,
+                )
+                entry = {
+                    "headroom_pct": headroom,
+                    "ttd_band": band,
+                    **cluster_entry,
+                    "nominal": nominal_entry,
+                }
+            cell_thresholds[(headroom, band)] = entry
         raw_probabilities[headroom] = raw_headroom
         # The report tables use the selected calibrator at this headroom; the old per-headroom
         # isotonic stays as a diagnostic column only.
@@ -810,6 +877,11 @@ def _calibration_cells(folds: tuple[FoldResult, ...], config: TrainingConfig) ->
                         "slope": stats["slope"],
                         "intercept": stats["intercept"],
                         "ece": stats["ece"],
+                        "ece_descriptive": True,
+                        "bins_used": stats["bins_used"],
+                        "bin_counts": stats["bin_counts"],
+                        "min_probability": stats["min_probability"],
+                        "max_probability": stats["max_probability"],
                     }
                 )
     return rows
@@ -821,11 +893,25 @@ def _threshold_cells(
     *,
     floor: float,
     min_alerts: int,
+    min_fold_fraction: float | None = None,
+    min_dates: int | None = None,
+    candidate_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Pool per-fold cell thresholds into one row per headroom x TTD band."""
+    """Pool per-fold cell thresholds into one row per headroom x TTD band.
+
+    Enforces the cell qualification rule: a cell has an operating point only when it qualifies in
+    at least ``ceil(min_fold_fraction * len(folds))`` folds (3 of 4 for evaluation) AND spans at
+    least ``min_dates`` distinct calibration departure dates. Also records the nominal Wilson
+    comparison side by side.
+    """
     rows: list[dict[str, Any]] = []
     if not folds:
         return rows
+    fold_fraction = config.report.threshold_min_fold_fraction if min_fold_fraction is None else min_fold_fraction
+    required_dates = config.report.threshold_min_dates if min_dates is None else min_dates
+    required_folds = max(1, math.ceil(fold_fraction * len(folds)))
+    fold_bands = [_ttd_array(fold.test) for fold in folds]
+
     for headroom in config.label.headroom_pct:
         for band in band_labels():
             calibration_alerts = 0
@@ -833,13 +919,29 @@ def _threshold_cells(
             calibration_positives = 0
             calibration_true_positives = 0.0
             qualifying_folds = 0
+            nominal_qualifying_folds = 0
             thresholds: list[float] = []
-            total_alerts = 0
-            true_positives = 0
+            nominal_thresholds: list[float] = []
+            deff_values: list[float] = []
+            icc_values: list[float] = []
+            alert_cluster_counts: list[int] = []
+            qualifying_date_set: set[str] = set()
+            nominal_date_set: set[str] = set()
+            qualifying_date_fallback: list[int] = []
+            raw_alerts = 0
+            raw_true_positives = 0
+            nominal_alerts = 0
+            nominal_true_positives = 0
             positives = 0
             test_rows = 0
-            for fold in folds:
-                entry = fold.cell_thresholds.get((headroom, band))
+            for fold, bands in zip(folds, fold_bands, strict=True):
+                raw_entry = fold.cell_thresholds.get((headroom, band))
+                entry = (
+                    raw_entry.get("floor_candidates", {}).get(candidate_key)
+                    if candidate_key is not None and raw_entry is not None
+                    else raw_entry
+                )
+                nominal = raw_entry.get("nominal") if raw_entry is not None else None
                 if entry is not None:
                     calibration_positives += int(entry["positives"])
                     if entry["qualified"]:
@@ -847,52 +949,141 @@ def _threshold_cells(
                         calibration_alerts += int(entry["alerts"])
                         calibration_true += float(entry["precision"]) * int(entry["alerts"])
                         calibration_true_positives += float(entry["recall"]) * int(entry["positives"])
+                        for value in entry.get("calibration_date_values", ()):
+                            qualifying_date_set.add(str(value))
+                        if "calibration_dates" in entry:
+                            qualifying_date_fallback.append(int(entry["calibration_dates"]))
                         if entry["threshold"] is not None:
                             thresholds.append(float(entry["threshold"]))
-                bands = _ttd_array(fold.test)
+                        if entry.get("deff") is not None:
+                            deff_values.append(float(entry["deff"]))
+                        if entry.get("icc") is not None:
+                            icc_values.append(float(entry["icc"]))
+                        if entry.get("alert_clusters") is not None:
+                            alert_cluster_counts.append(int(entry["alert_clusters"]))
+                if nominal is not None and nominal.get("qualified"):
+                    nominal_qualifying_folds += 1
+                    if raw_entry is not None:
+                        for value in raw_entry.get("calibration_date_values", ()):
+                            nominal_date_set.add(str(value))
+                    if nominal.get("threshold") is not None:
+                        nominal_thresholds.append(float(nominal["threshold"]))
                 mask = bands == band
                 if int(mask.sum()) == 0:
                     continue
                 test_rows += int(mask.sum())
                 labels = fold.labels[headroom][mask]
                 positives += int(np.sum(labels))
-                if entry is None or not entry["qualified"]:
-                    continue
-                alert = fold.probabilities[headroom][mask] >= float(entry["threshold"])
-                total_alerts += int(alert.sum())
-                true_positives += int(np.sum(alert & (labels == 1)))
+                probs = fold.probabilities[headroom][mask]
+                if entry is not None and entry["qualified"]:
+                    alert = probs >= float(entry["threshold"])
+                    raw_alerts += int(alert.sum())
+                    raw_true_positives += int(np.sum(alert & (labels == 1)))
+                if nominal is not None and nominal.get("qualified"):
+                    nom_alert = probs >= float(nominal["threshold"])
+                    nominal_alerts += int(nom_alert.sum())
+                    nominal_true_positives += int(np.sum(nom_alert & (labels == 1)))
+
+            if qualifying_date_set:
+                calibration_dates = len(qualifying_date_set)
+            elif qualifying_date_fallback:
+                calibration_dates = max(qualifying_date_fallback)
+            else:
+                calibration_dates = 0
+
+            meets_folds = qualifying_folds >= required_folds
+            meets_dates = calibration_dates >= required_dates
+            operating_point = bool(meets_folds and meets_dates)
+            if operating_point:
+                rejection_reason: str | None = None
+            elif not meets_folds and not meets_dates:
+                rejection_reason = "insufficient_folds_and_dates"
+            elif not meets_folds:
+                rejection_reason = "insufficient_folds"
+            else:
+                rejection_reason = "insufficient_dates"
+
+            total_alerts = raw_alerts if operating_point else 0
+            true_positives = raw_true_positives if operating_point else 0
             precision = true_positives / total_alerts if total_alerts else None
             recall = true_positives / positives if positives else None
+            test_alert_share = total_alerts / test_rows if test_rows else 0.0
             calibration_precision = calibration_true / calibration_alerts if calibration_alerts else None
             calibration_recall = calibration_true_positives / calibration_positives if calibration_positives else None
+
+            nominal_any_fold = nominal_qualifying_folds > 0
+            nominal_dates = len(nominal_date_set) if nominal_date_set else calibration_dates
+            nominal_rule_met = bool(nominal_qualifying_folds >= required_folds and nominal_dates >= required_dates)
+            nom_precision = nominal_true_positives / nominal_alerts if nominal_alerts else None
+            nom_recall = nominal_true_positives / positives if positives else None
+            nom_alert_share = nominal_alerts / test_rows if test_rows else 0.0
+
             rows.append(
                 {
                     "headroom_pct": headroom,
                     "ttd_band": band,
                     "qualifying_folds": qualifying_folds,
+                    "required_folds": required_folds,
                     "folds": len(folds),
+                    "calibration_dates": calibration_dates,
+                    "min_dates": required_dates,
                     "thresholds": sorted(thresholds),
+                    "median_threshold": float(np.median(thresholds)) if operating_point and thresholds else None,
                     "calibration_alerts": calibration_alerts,
                     "calibration_precision": calibration_precision,
                     "calibration_recall": calibration_recall,
+                    "deff_min": float(min(deff_values)) if deff_values else None,
+                    "deff_median": float(np.median(deff_values)) if deff_values else None,
+                    "deff_max": float(max(deff_values)) if deff_values else None,
+                    "icc_median": float(np.median(icc_values)) if icc_values else None,
+                    "alert_clusters_median": float(np.median(alert_cluster_counts)) if alert_cluster_counts else None,
                     "test_rows": test_rows,
                     "test_alerts": total_alerts,
+                    "test_alert_share": test_alert_share,
+                    "raw_qualifying_fold_test_alerts": raw_alerts,
                     "test_precision": precision,
                     "test_recall": recall,
                     "test_positives": positives,
-                    "floor_met": bool(precision is not None and precision >= floor and total_alerts >= min_alerts),
-                    "operating_point": qualifying_folds > 0,
+                    "floor_met": bool(
+                        operating_point and precision is not None and precision >= floor and total_alerts >= min_alerts
+                    ),
+                    "operating_point": operating_point,
+                    "rejection_reason": rejection_reason,
+                    "nominal_qualifying_folds": nominal_qualifying_folds,
+                    "nominal_any_fold_operating_point": nominal_any_fold,
+                    "nominal_operating_point": nominal_rule_met,
+                    "nominal_thresholds": sorted(nominal_thresholds),
+                    "nominal_test_alerts": nominal_alerts,
+                    "nominal_test_alert_share": nom_alert_share,
+                    "nominal_test_precision": nom_precision,
+                    "nominal_test_recall": nom_recall,
+                    "nominal_floor_met": bool(
+                        nom_precision is not None and nom_precision >= floor and nominal_alerts >= min_alerts
+                    ),
+                    "lost_vs_nominal_any_fold": bool(nominal_any_fold and not operating_point),
+                    "lost_vs_nominal_rule": bool(nominal_rule_met and not operating_point),
                 }
             )
     return rows
 
 
+def _valid_operating_cells(rows: list[dict[str, Any]]) -> set[tuple[int, str]]:
+    """Return ``(headroom_pct, ttd_band)`` pairs with a qualifying operating point."""
+    return {(int(row["headroom_pct"]), str(row["ttd_band"])) for row in rows if row["operating_point"]}
+
+
 def _threshold_hold_rate(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarise how many cells with an operating point held the floor on test."""
+    """Summarise how many cells with an operating point held the floor on test.
+
+    The headline is the substantive hold rate (``test_alerts >= 100`` and ``test_recall >= 0.05``);
+    thin/nominal cells are reported separately alongside cells lost to the cluster and fold/date rules.
+    """
     with_point = [row for row in rows if row["operating_point"]]
     met = [row for row in with_point if row["floor_met"]]
     substantive = [row for row in with_point if row["test_alerts"] >= 100 and (row["test_recall"] or 0.0) >= 0.05]
     substantive_met = [row for row in substantive if row["floor_met"]]
+    thin = [row for row in with_point if row not in substantive]
+    thin_met = [row for row in thin if row["floor_met"]]
     return {
         "cells": len(rows),
         "with_operating_point": len(with_point),
@@ -901,22 +1092,58 @@ def _threshold_hold_rate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "substantive_cells": len(substantive),
         "substantive_test_floor_met": len(substantive_met),
         "substantive_hold_rate": (len(substantive_met) / len(substantive)) if substantive else None,
+        "thin_cells": len(thin),
+        "thin_test_floor_met": len(thin_met),
+        "thin_hold_rate": (len(thin_met) / len(thin)) if thin else None,
+        "nominal_any_fold_with_operating_point": sum(1 for row in rows if row.get("nominal_any_fold_operating_point")),
+        "nominal_with_operating_point": sum(1 for row in rows if row.get("nominal_operating_point")),
+        "cells_lost_vs_nominal_any_fold": sum(1 for row in rows if row.get("lost_vs_nominal_any_fold")),
+        "cells_lost_vs_nominal_rule": sum(1 for row in rows if row.get("lost_vs_nominal_rule")),
+        "cells_lost_to_min_folds": sum(
+            1 for row in rows if row.get("rejection_reason") in {"insufficient_folds", "insufficient_folds_and_dates"}
+        ),
+        "cells_lost_to_min_dates": sum(
+            1 for row in rows if row.get("rejection_reason") in {"insufficient_dates", "insufficient_folds_and_dates"}
+        ),
     }
 
 
-def _pooled_cell_metrics(folds: tuple[FoldResult, ...], config: TrainingConfig) -> dict[str, Any]:
-    """Pooled precision and recall using each row's own fold and cell threshold."""
+def _pooled_cell_metrics(
+    folds: tuple[FoldResult, ...],
+    config: TrainingConfig,
+    *,
+    valid_cells: set[tuple[int, str]] | None = None,
+    candidate_key: str | None = None,
+) -> dict[str, Any]:
+    """Pooled precision, recall, alert share and cell coverage using each row's fold/cell threshold."""
     alerts = 0
     true_positives = 0
     positives = 0
     rows = 0
+    covered_rows = 0
+    operating_cell_rows = 0
+    band_totals = {
+        band: {"rows": 0, "covered_rows": 0, "operating_cell_rows": 0, "alerts": 0} for band in band_labels()
+    }
     for fold in folds:
         bands = _ttd_array(fold.test)
         thresholds = np.full(len(fold.test), np.nan, dtype=np.float64)
-        for (headroom, band), entry in fold.cell_thresholds.items():
+        in_operating_cell = np.zeros(len(fold.test), dtype=bool)
+        for (headroom, band), raw_entry in fold.cell_thresholds.items():
+            if valid_cells is not None and (headroom, band) not in valid_cells:
+                continue
+            entry = (
+                raw_entry.get("floor_candidates", {}).get(candidate_key)
+                if candidate_key is not None and raw_entry is not None
+                else raw_entry
+            )
+            mask = (fold.test.headroom == headroom) & (bands == band)
+            if valid_cells is not None:
+                in_operating_cell |= mask
             if entry is None or not entry["qualified"]:
                 continue
-            mask = (fold.test.headroom == headroom) & (bands == band)
+            if valid_cells is None:
+                in_operating_cell |= mask
             thresholds[mask] = float(entry["threshold"])
         valid = np.isfinite(thresholds)
         probabilities = np.zeros(len(fold.test), dtype=np.float64)
@@ -928,12 +1155,90 @@ def _pooled_cell_metrics(folds: tuple[FoldResult, ...], config: TrainingConfig) 
         true_positives += int(np.sum(alert & (fold.test.y == 1)))
         positives += int(np.sum(fold.test.y))
         rows += len(fold.test)
+        covered_rows += int(valid.sum())
+        operating_cell_rows += int(in_operating_cell.sum())
+        for band in band_labels():
+            band_mask = bands == band
+            if not band_mask.any():
+                continue
+            band_totals[band]["rows"] += int(band_mask.sum())
+            band_totals[band]["covered_rows"] += int((band_mask & valid).sum())
+            band_totals[band]["operating_cell_rows"] += int((band_mask & in_operating_cell).sum())
+            band_totals[band]["alerts"] += int((band_mask & alert).sum())
+    coverage_by_band = {
+        band: {
+            "rows": counts["rows"],
+            "covered_rows": counts["covered_rows"],
+            "covered_share": (counts["covered_rows"] / counts["rows"]) if counts["rows"] else None,
+            "operating_cell_rows": counts["operating_cell_rows"],
+            "operating_cell_share": (counts["operating_cell_rows"] / counts["rows"]) if counts["rows"] else None,
+            "alerts": counts["alerts"],
+            "alert_share": (counts["alerts"] / counts["rows"]) if counts["rows"] else None,
+        }
+        for band, counts in band_totals.items()
+        if counts["rows"] > 0
+    }
     return {
         "cell_threshold_rows": rows,
         "cell_threshold_alerts": alerts,
+        "assigned_headroom_alert_share": (alerts / rows) if rows else None,
+        "covered_snapshot_share": (covered_rows / rows) if rows else None,
+        "operating_cell_snapshot_share": (operating_cell_rows / rows) if rows else None,
+        "coverage_by_band": coverage_by_band,
         "cell_threshold_precision": (true_positives / alerts) if alerts else None,
         "cell_threshold_recall": (true_positives / positives) if positives else None,
     }
+
+
+def _threshold_floor_tradeoff(
+    dev_folds: tuple[FoldResult, ...],
+    config: TrainingConfig,
+    *,
+    floor: float,
+) -> list[dict[str, Any]]:
+    """Development-fold coverage/precision trade-off across candidate minimum-alert floors."""
+    if not dev_folds:
+        return []
+    candidates = tuple(sorted({*THRESHOLD_FLOOR_CANDIDATES, config.report.threshold_min_alerts}))
+    has_candidates = all(
+        all("floor_candidates" in entry for entry in fold.cell_thresholds.values()) for fold in dev_folds
+    )
+    if not has_candidates:
+        return []
+    tradeoff: list[dict[str, Any]] = []
+    baseline_cells: int | None = None
+    for min_alerts in candidates:
+        key = str(min_alerts)
+        cells = _threshold_cells(
+            dev_folds,
+            config,
+            floor=floor,
+            min_alerts=min_alerts,
+            candidate_key=key,
+        )
+        valid = _valid_operating_cells(cells)
+        hold = _threshold_hold_rate(cells)
+        pooled = _pooled_cell_metrics(dev_folds, config, valid_cells=valid, candidate_key=key)
+        if baseline_cells is None:
+            baseline_cells = hold["with_operating_point"]
+        tradeoff.append(
+            {
+                "min_alerts": int(min_alerts),
+                "unit": "per_fold",
+                "sample_rate": config.sample.sample_rate,
+                "min_fold_fraction": config.report.threshold_min_fold_fraction,
+                "min_dates": config.report.threshold_min_dates,
+                "operating_cells": hold["with_operating_point"],
+                "cells_lost_vs_lowest_floor": baseline_cells - hold["with_operating_point"],
+                "substantive_cells": hold["substantive_cells"],
+                "substantive_hold_rate": hold["substantive_hold_rate"],
+                "assigned_headroom_alert_share": pooled["assigned_headroom_alert_share"],
+                "covered_snapshot_share": pooled["covered_snapshot_share"],
+                "cell_threshold_precision": pooled["cell_threshold_precision"],
+                "cell_threshold_recall": pooled["cell_threshold_recall"],
+            }
+        )
+    return tradeoff
 
 
 def _pr_curves(folds: tuple[FoldResult, ...]) -> list[dict[str, Any]]:
@@ -966,11 +1271,22 @@ def _decision_value_cells(
     *,
     replicates: int,
     seed: int,
+    valid_cells: set[tuple[int, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Decision value per headroom x TTD band on the next-day check."""
+    """Decision value per headroom x TTD band on the next-day check (per-row and per-chain)."""
     rows: list[dict[str, Any]] = []
     if not folds:
         return rows
+    prepped = [
+        (
+            fold,
+            _ttd_array(fold.test),
+            np.asarray(fold.test.check_price, dtype=np.float64),
+            np.asarray(fold.test.price, dtype=np.float64),
+            fold.test.chain if fold.test.chain is not None else fold.test.series,
+        )
+        for fold in folds
+    ]
     for headroom in config.label.headroom_pct:
         for band in band_labels():
             prices: list[Array] = []
@@ -978,18 +1294,18 @@ def _decision_value_cells(
             alerts: list[Array] = []
             labels: list[Array] = []
             groups: list[Array] = []
+            chains: list[Array] = []
+            snapshots: list[Array] = []
+            cell_allowed = valid_cells is None or (headroom, band) in valid_cells
             operating = False
-            for fold in folds:
-                bands = _ttd_array(fold.test)
-                check = np.asarray(fold.test.check_price, dtype=np.float64)
-                price = np.asarray(fold.test.price, dtype=np.float64)
+            for fold, bands, check, price, identity in prepped:
                 mask = (bands == band) & np.isfinite(check) & np.isfinite(price) & (price > 0)
                 if not mask.any():
                     continue
                 entry = fold.cell_thresholds.get((headroom, band))
-                qualified = bool(entry is not None and entry["qualified"])
+                qualified = bool(cell_allowed and entry is not None and entry["qualified"])
                 operating = operating or qualified
-                if qualified:
+                if qualified and entry is not None:
                     alert = fold.probabilities[headroom][mask] >= float(entry["threshold"])
                 else:
                     alert = np.zeros(int(mask.sum()), dtype=bool)
@@ -998,6 +1314,8 @@ def _decision_value_cells(
                 alerts.append(alert)
                 labels.append(fold.labels[headroom][mask])
                 groups.append(fold.test.departure_date[mask])
+                chains.append(identity[mask])
+                snapshots.append(fold.test.snapshot_at[mask])
             if not prices:
                 continue
             row = _decision_row(
@@ -1010,6 +1328,8 @@ def _decision_value_cells(
                 replicates=replicates,
                 seed=seed + headroom * 1000 + sum((index + 1) * ord(char) for index, char in enumerate(band)),
                 labels=np.concatenate(labels),
+                chain_id=np.concatenate(chains),
+                snapshot_at=np.concatenate(snapshots),
             )
             row["operating_point"] = operating
             rows.append(row)
@@ -1103,29 +1423,80 @@ def _grouped_importance(
     ]
     entries.extend(("feature", name, (name,)) for name in spec.names)
     rows: list[dict[str, Any]] = []
-    for kind, name, names in entries:
-        deltas: list[float] = []
+    for entry_idx, (kind, name, names) in enumerate(entries):
         date_means: list[Array] = []
         for _ in range(repeats):
             order = rng.permutation(len(selected))
             overrides = _permuted_features(pooled_sample.features, names, order)
             delta = _importance_losses(samples, overrides) - baseline
-            deltas.append(float(delta.mean()))
             date_means.append(np.bincount(date_inverse, weights=delta, minlength=len(date_values)) / date_counts)
-        values = np.asarray(deltas, dtype=np.float64)
+        # Target the equal-date-weighted mean consistently across point estimate and both CIs
+        # so the point estimate never drifts outside its own CIs when boundary dates have fewer rows.
+        date_repeat_means = np.asarray([float(np.mean(dm)) for dm in date_means], dtype=np.float64)
         mean_by_date = np.mean(np.column_stack(date_means), axis=1)
+        ci_t = student_t_ci(mean_by_date)
+        ci_boot = cluster_mean_bootstrap_ci(
+            mean_by_date,
+            date_values,
+            replicates=400,
+            seed=seed + 10_000 + entry_idx * 2,
+        )
+
+        # Within-date permutation is computed only for features/families that vary inside at least
+        # one departure date; a date-constant feature (e.g. departure_weekday) is a no-op within date.
+        varying = tuple(
+            col for col in names if feature_varies_within_cluster(pooled_sample.features[col], selected_departure)
+        )
+        within_delta: float | None = None
+        within_std: float | None = None
+        within_ci_t: list[float] | None = None
+        within_ci_boot: list[float] | None = None
+        within_skipped: str | None = None
+        if varying:
+            within_date_means: list[Array] = []
+            for _ in range(repeats):
+                order_within = within_cluster_permutation(selected_departure, rng)
+                overrides = _permuted_features(pooled_sample.features, varying, order_within)
+                delta_w = _importance_losses(samples, overrides) - baseline
+                within_date_means.append(
+                    np.bincount(date_inverse, weights=delta_w, minlength=len(date_values)) / date_counts
+                )
+            within_repeat_means = np.asarray([float(np.mean(dm)) for dm in within_date_means], dtype=np.float64)
+            within_mean_by_date = np.mean(np.column_stack(within_date_means), axis=1)
+            within_delta = float(np.mean(within_mean_by_date))
+            within_std = float(within_repeat_means.std())
+            within_ci_t = student_t_ci(within_mean_by_date)
+            within_ci_boot = cluster_mean_bootstrap_ci(
+                within_mean_by_date,
+                date_values,
+                replicates=400,
+                seed=seed + 10_001 + entry_idx * 2,
+            )
+        else:
+            within_skipped = "date_constant"
+
         rows.append(
             {
                 "kind": kind,
                 "name": name,
                 "features": list(names),
-                "delta_log_loss": float(values.mean()),
-                "std": float(values.std()),
-                "min": float(values.min()),
-                "max": float(values.max()),
+                "mean_weighting": "equal_date_weighted",
+                "delta_log_loss": float(np.mean(mean_by_date)),
+                "std": float(date_repeat_means.std()),
+                "min": float(date_repeat_means.min()),
+                "max": float(date_repeat_means.max()),
                 "date_std": float(np.std(mean_by_date)),
                 "date_min": float(np.min(mean_by_date)),
                 "date_max": float(np.max(mean_by_date)),
+                "ci_delta_log_loss_t": ci_t,
+                "ci_delta_log_loss_bootstrap": ci_boot,
+                "varies_within_date": bool(varying),
+                "within_date_features": list(varying),
+                "within_date_delta_log_loss": within_delta,
+                "within_date_std": within_std,
+                "within_date_ci_t": within_ci_t,
+                "within_date_ci_bootstrap": within_ci_boot,
+                "within_date_skipped_reason": within_skipped,
                 "repeats": int(repeats),
                 "rows": len(selected),
                 "departures": len(date_values),
@@ -1146,7 +1517,7 @@ def _code_identity() -> tuple[str | None, bool | None]:
 def _fit_code_hash() -> str:
     """Hash the fit-relevant source files for cache identity."""
     root = Path(__file__).resolve().parents[1]
-    excluded = {"cli.py", "report.py", "__init__.py"}
+    excluded = {"cli.py", "report.py", "scoring.py", "__init__.py"}
     files = sorted(path for path in (root / "training").glob("*.py") if path.name not in excluded)
     files.extend((root / "calendar.py", root / "silver" / "_duck.py", root.parent.parent / "uv.lock"))
     digest = hashlib.sha256()
@@ -1331,7 +1702,10 @@ def _save_cached_fold(
 
 
 def _pooled_summary(
-    folds: tuple[FoldResult, ...], config: TrainingConfig
+    folds: tuple[FoldResult, ...],
+    config: TrainingConfig,
+    *,
+    valid_cells: set[tuple[int, str]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Compute pooled metrics and headroom tables for a set of folds."""
     pooled = concat_tabular([item.test for item in folds])
@@ -1352,6 +1726,8 @@ def _pooled_summary(
         bands = _ttd_array(item.test)
         thresholds = np.full(len(item.test), np.inf, dtype=np.float64)
         for (headroom, band), entry in item.cell_thresholds.items():
+            if valid_cells is not None and (headroom, band) not in valid_cells:
+                continue
             if entry is not None and entry["qualified"]:
                 mask = (item.test.headroom == headroom) & (bands == band)
                 thresholds[mask] = float(entry["threshold"])
@@ -1365,7 +1741,7 @@ def _pooled_summary(
         np.concatenate(cell_thresholds),
     )
     headroom, headroom_ttd = _headroom_rows(pooled, folds, config)
-    metrics.update(_pooled_cell_metrics(folds, config))
+    metrics.update(_pooled_cell_metrics(folds, config, valid_cells=valid_cells))
     return metrics, headroom, headroom_ttd
 
 
@@ -1477,43 +1853,53 @@ def run_backtest(
         warnings.append("fold cache disabled: the working tree is dirty or the git state is unknown")
     if not evaluation:
         warnings.append("evaluation folds were not scored; pass --evaluate-test to score them")
-    pooled_metrics: dict[str, Any] = {}
-    headroom_rows: list[dict[str, Any]] = []
-    headroom_ttd: list[dict[str, Any]] = []
-    decision_value: list[dict[str, Any]] = []
-    if evaluation:
-        pooled_metrics, headroom_rows, headroom_ttd = _pooled_summary(evaluation, config)
-        decision_value = _decision_value_cells(
-            evaluation,
-            config,
-            replicates=config.report.metric_bootstrap_replicates,
-            seed=config.seed + 2,
-        )
-    development_results = tuple(item for item in results if item.fold.role == "development")
-    development_decision_value = _decision_value_cells(
-        development_results,
-        config,
-        replicates=config.report.metric_bootstrap_replicates,
-        seed=config.seed + 3,
-    )
-    development_pooled: dict[str, Any] = {}
-    development_headroom: list[dict[str, Any]] = []
-    development_headroom_ttd: list[dict[str, Any]] = []
-    if development_results:
-        development_pooled, development_headroom, development_headroom_ttd = _pooled_summary(
-            development_results, config
-        )
     threshold_cells = _threshold_cells(
         evaluation,
         config,
         floor=recipe.threshold_floor,
         min_alerts=recipe.threshold_min_alerts,
     )
+    development_results = tuple(item for item in results if item.fold.role == "development")
     development_threshold_cells = _threshold_cells(
         development_results,
         config,
         floor=recipe.threshold_floor,
         min_alerts=recipe.threshold_min_alerts,
+    )
+    eval_valid_cells = _valid_operating_cells(threshold_cells)
+    dev_valid_cells = _valid_operating_cells(development_threshold_cells)
+
+    pooled_metrics: dict[str, Any] = {}
+    headroom_rows: list[dict[str, Any]] = []
+    headroom_ttd: list[dict[str, Any]] = []
+    decision_value: list[dict[str, Any]] = []
+    if evaluation:
+        pooled_metrics, headroom_rows, headroom_ttd = _pooled_summary(evaluation, config, valid_cells=eval_valid_cells)
+        decision_value = _decision_value_cells(
+            evaluation,
+            config,
+            replicates=config.report.metric_bootstrap_replicates,
+            seed=config.seed + 2,
+            valid_cells=eval_valid_cells,
+        )
+    development_decision_value = _decision_value_cells(
+        development_results,
+        config,
+        replicates=config.report.metric_bootstrap_replicates,
+        seed=config.seed + 3,
+        valid_cells=dev_valid_cells,
+    )
+    development_pooled: dict[str, Any] = {}
+    development_headroom: list[dict[str, Any]] = []
+    development_headroom_ttd: list[dict[str, Any]] = []
+    if development_results:
+        development_pooled, development_headroom, development_headroom_ttd = _pooled_summary(
+            development_results, config, valid_cells=dev_valid_cells
+        )
+    development_floor_tradeoff = _threshold_floor_tradeoff(
+        development_results,
+        config,
+        floor=recipe.threshold_floor,
     )
     importance = _grouped_importance(
         development_results,
@@ -1539,6 +1925,7 @@ def run_backtest(
         development_pr_curves=_pr_curves(development_results),
         threshold_hold_rate=_threshold_hold_rate(threshold_cells),
         development_threshold_hold_rate=_threshold_hold_rate(development_threshold_cells),
+        development_floor_tradeoff=development_floor_tradeoff,
         decision_value=decision_value,
         development_decision_value=development_decision_value,
         importance=importance,
@@ -1818,7 +2205,7 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
         )
     calibration_cells_table = (
         _table(
-            ["headroom %", "TTD band", "era", "rows", "prevalence", "slope", "intercept", "ECE"],
+            ["headroom %", "TTD band", "era", "rows", "prevalence", "bins", "slope", "intercept", "ECE (descriptive)"],
             [
                 [
                     item["headroom_pct"],
@@ -1826,6 +2213,7 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
                     item["era"],
                     item["rows"],
                     _p(item.get("prevalence")),
+                    item.get("bins_used"),
                     _fmt(item.get("slope")),
                     _fmt(item.get("intercept")),
                     _fmt(item.get("ece")),
@@ -1836,81 +2224,51 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
         if result.calibration_cells
         else "Evaluation folds were not scored."
     )
+    threshold_headers = [
+        "headroom %",
+        "TTD band",
+        "operating point",
+        "threshold",
+        "nominal threshold",
+        "folds",
+        "dates",
+        "median deff",
+        "test alerts",
+        "alert share",
+        "test precision",
+        "test recall",
+        "nominal recall",
+        "floor met",
+    ]
+
+    def _threshold_rows(items: list[dict[str, Any]]) -> list[list[Any]]:
+        return [
+            [
+                item["headroom_pct"],
+                item["ttd_band"],
+                _yes(item.get("operating_point")),
+                _value_range(item.get("thresholds")) if item.get("operating_point") else "—",
+                _value_range(item.get("nominal_thresholds")),
+                f"{item['qualifying_folds']}/{item['folds']}",
+                item.get("calibration_dates"),
+                _fmt(item.get("deff_median"), 2),
+                item["test_alerts"],
+                _p(item.get("test_alert_share")),
+                _fmt(item.get("test_precision")),
+                _fmt(item.get("test_recall")),
+                _fmt(item.get("nominal_test_recall")),
+                _yes(item.get("floor_met")),
+            ]
+            for item in items
+        ]
+
     development_threshold_table = (
-        _table(
-            [
-                "headroom %",
-                "TTD band",
-                "operating point",
-                "threshold",
-                "folds",
-                "cal alerts",
-                "cal precision",
-                "cal recall",
-                "test rows",
-                "test alerts",
-                "test precision",
-                "test recall",
-                "floor met",
-            ],
-            [
-                [
-                    item["headroom_pct"],
-                    item["ttd_band"],
-                    _yes(item.get("operating_point")),
-                    _value_range(item.get("thresholds")),
-                    f"{item['qualifying_folds']}/{item['folds']}",
-                    item["calibration_alerts"],
-                    _fmt(item.get("calibration_precision")),
-                    _fmt(item.get("calibration_recall")),
-                    item["test_rows"],
-                    item["test_alerts"],
-                    _fmt(item.get("test_precision")),
-                    _fmt(item.get("test_recall")),
-                    _yes(item.get("floor_met")),
-                ]
-                for item in result.development_threshold_cells
-            ],
-        )
+        _table(threshold_headers, _threshold_rows(result.development_threshold_cells))
         if result.development_threshold_cells
         else "Development folds were not scored."
     )
     threshold_table = (
-        _table(
-            [
-                "headroom %",
-                "TTD band",
-                "operating point",
-                "threshold",
-                "folds",
-                "cal alerts",
-                "cal precision",
-                "cal recall",
-                "test rows",
-                "test alerts",
-                "test precision",
-                "test recall",
-                "floor met",
-            ],
-            [
-                [
-                    item["headroom_pct"],
-                    item["ttd_band"],
-                    _yes(item.get("operating_point")),
-                    _value_range(item.get("thresholds")),
-                    f"{item['qualifying_folds']}/{item['folds']}",
-                    item["calibration_alerts"],
-                    _fmt(item.get("calibration_precision")),
-                    _fmt(item.get("calibration_recall")),
-                    item["test_rows"],
-                    item["test_alerts"],
-                    _fmt(item.get("test_precision")),
-                    _fmt(item.get("test_recall")),
-                    _yes(item.get("floor_met")),
-                ]
-                for item in result.threshold_cells
-            ],
-        )
+        _table(threshold_headers, _threshold_rows(result.threshold_cells))
         if result.threshold_cells
         else "Evaluation folds were not scored."
     )
@@ -1918,17 +2276,29 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
     feature_importance = [row for row in result.importance if row["kind"] == "feature"]
     importance_table = (
         _table(
-            ["group", "features", "delta log loss", "std", "min", "max", "date std", "rows", "departures"],
+            [
+                "group",
+                "features",
+                "global delta",
+                "global 95 % t-CI",
+                "within-date delta",
+                "within-date 95 % t-CI",
+                "date std",
+                "departures",
+            ],
             [
                 [
                     row["name"],
                     len(row["features"]),
                     _fmt(row["delta_log_loss"], 5),
-                    _fmt(row["std"], 5),
-                    _fmt(row["min"], 5),
-                    _fmt(row["max"], 5),
+                    _ci(row.get("ci_delta_log_loss_t"), 5),
+                    (
+                        _fmt(row.get("within_date_delta_log_loss"), 5)
+                        if row.get("varies_within_date", True)
+                        else "date-constant"
+                    ),
+                    (_ci(row.get("within_date_ci_t"), 5) if row.get("varies_within_date", True) else "—"),
                     _fmt(row.get("date_std"), 5),
-                    row["rows"],
                     row["departures"],
                 ]
                 for row in family_importance
@@ -1939,14 +2309,26 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
     )
     feature_importance_table = (
         _table(
-            ["feature", "delta log loss", "std", "min", "max", "date std", "departures"],
+            [
+                "feature",
+                "global delta",
+                "global 95 % t-CI",
+                "within-date delta",
+                "within-date 95 % t-CI",
+                "date std",
+                "departures",
+            ],
             [
                 [
                     row["name"],
                     _fmt(row["delta_log_loss"], 5),
-                    _fmt(row["std"], 5),
-                    _fmt(row["min"], 5),
-                    _fmt(row["max"], 5),
+                    _ci(row.get("ci_delta_log_loss_t"), 5),
+                    (
+                        _fmt(row.get("within_date_delta_log_loss"), 5)
+                        if row.get("varies_within_date", True)
+                        else "date-constant"
+                    ),
+                    (_ci(row.get("within_date_ci_t"), 5) if row.get("varies_within_date", True) else "—"),
                     _fmt(row.get("date_std"), 5),
                     row["departures"],
                 ]
@@ -2017,20 +2399,32 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
     hold_rate = result.threshold_hold_rate or {}
     development_hold_rate = result.development_threshold_hold_rate or {}
     hold_note = (
-        f"{hold_rate.get('test_floor_met', 0)} of {hold_rate.get('with_operating_point', 0)} cells with an "
-        f"operating point held the {result.recipe.threshold_floor:g} point-estimate test precision floor "
-        f"({_p(hold_rate.get('hold_rate'))}); among cells with at least 100 test alerts and 5 % recall, "
-        f"{hold_rate.get('substantive_test_floor_met', 0)} of {hold_rate.get('substantive_cells', 0)} held "
-        f"({_p(hold_rate.get('substantive_hold_rate'))}). The Wilson bound is nominal under "
-        "departure-date correlation; the hold rate is descriptive, not a 95 % guarantee."
-        if hold_rate.get("with_operating_point", 0) > 0
-        else "No evaluation cell has an operating point."
+        f"Substantive headline (≥ 100 test alerts and ≥ 5 % recall): "
+        f"{hold_rate.get('substantive_test_floor_met', 0)} of {hold_rate.get('substantive_cells', 0)} "
+        f"cells held the {result.recipe.threshold_floor:g} precision floor "
+        f"({_p(hold_rate.get('substantive_hold_rate'))}); thin cells: "
+        f"{hold_rate.get('thin_test_floor_met', 0)} of {hold_rate.get('thin_cells', 0)} "
+        f"({_p(hold_rate.get('thin_hold_rate'))}); overall: "
+        f"{hold_rate.get('test_floor_met', 0)} of {hold_rate.get('with_operating_point', 0)} "
+        f"({_p(hold_rate.get('hold_rate'))}; {hold_rate.get('cells_lost_vs_nominal_any_fold', 0)} cells "
+        "lost vs nominal any-fold Wilson). Bounds use the design-effect Wilson t-bound."
+        if result.threshold_cells and hold_rate.get("with_operating_point", 0) > 0
+        else (
+            "No evaluation cell has an operating point."
+            if result.threshold_cells
+            else "Evaluation folds were not scored."
+        )
     )
     development_hold_note = (
+        f"Substantive headline: {development_hold_rate.get('substantive_test_floor_met', 0)} of "
+        f"{development_hold_rate.get('substantive_cells', 0)} development cells held "
+        f"({_p(development_hold_rate.get('substantive_hold_rate'))}); thin cells: "
+        f"{development_hold_rate.get('thin_test_floor_met', 0)} of "
+        f"{development_hold_rate.get('thin_cells', 0)}; overall: "
         f"{development_hold_rate.get('test_floor_met', 0)} of "
-        f"{development_hold_rate.get('with_operating_point', 0)} development cells with an operating "
-        f"point held the {result.recipe.threshold_floor:g} floor "
-        f"({_p(development_hold_rate.get('hold_rate'))})."
+        f"{development_hold_rate.get('with_operating_point', 0)} "
+        f"({_p(development_hold_rate.get('hold_rate'))}; "
+        f"{development_hold_rate.get('cells_lost_vs_nominal_any_fold', 0)} lost vs nominal any-fold)."
         if development_hold_rate.get("with_operating_point", 0) > 0
         else "No development cell has an operating point."
     )
@@ -2039,34 +2433,36 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
         "TTD band",
         "operating point",
         "rows",
+        "chains",
         "alert share",
-        "saving vs wait EUR",
-        "95 % CI vs wait",
-        "saving vs book EUR",
-        "95 % CI vs book",
-        "random vs wait",
-        "perfect breach vs wait",
-        "perfect breach vs book",
-        "perfect timing vs book",
+        "row vs wait EUR",
+        "chain vs wait EUR",
+        "lift vs random EUR",
+        "95 % CI lift",
+        "row vs book EUR",
+        "chain vs book EUR",
+        "perfect breach (pt)",
+        "perfect timing (pt)",
         "cost of waiting",
     ]
 
     def _decision_rows(items: list[dict[str, Any]]) -> list[list[Any]]:
-        """Render decision-value cells."""
+        """Render decision-value cells (per-row and per-chain side by side)."""
         return [
             [
                 item.get("headroom_pct"),
                 item.get("band"),
                 _yes(item.get("operating_point")),
                 item.get("rows"),
+                item.get("chain_count"),
                 _p(item.get("alert_share")),
                 _fmt(item.get("saving_vs_always_wait_eur"), 2),
-                _ci(item.get("ci_saving_vs_wait_eur")),
+                _fmt(item.get("chain_saving_vs_wait_eur"), 2),
+                _fmt(item.get("lift_vs_random_eur"), 2),
+                _ci(item.get("ci_lift_vs_random_eur"), 2),
                 _fmt(item.get("saving_vs_always_book_eur"), 2),
-                _ci(item.get("ci_saving_vs_book_eur")),
-                _fmt(item.get("random_alert_saving_vs_wait_eur"), 2),
+                _fmt(item.get("chain_saving_vs_book_eur"), 2),
                 _fmt(item.get("perfect_breach_vs_wait_eur"), 2),
-                _fmt(item.get("perfect_breach_vs_book_eur"), 2),
                 _fmt(item.get("perfect_timing_vs_book_eur"), 2),
                 _fmt(item.get("cost_of_waiting_eur"), 2),
             ]
@@ -2226,7 +2622,7 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
     )
     development_cells_table = (
         _table(
-            ["headroom %", "TTD band", "era", "rows", "prevalence", "slope", "intercept", "ECE"],
+            ["headroom %", "TTD band", "era", "rows", "prevalence", "bins", "slope", "intercept", "ECE (descriptive)"],
             [
                 [
                     item["headroom_pct"],
@@ -2234,6 +2630,7 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
                     item["era"],
                     item["rows"],
                     _p(item.get("prevalence")),
+                    item.get("bins_used"),
                     _fmt(item.get("slope")),
                     _fmt(item.get("intercept")),
                     _fmt(item.get("ece")),
@@ -2244,6 +2641,60 @@ def _report(result: BacktestResult, config: TrainingConfig, dataset_manifest: di
         if result.development_calibration_cells
         else "Development folds were not scored."
     )
+    floor_tradeoff_table = (
+        _table(
+            [
+                "min alerts / fold",
+                "operating cells",
+                "cells lost",
+                "substantive cells",
+                "substantive hold",
+                "alert share",
+                "covered share",
+                "precision",
+                "recall",
+            ],
+            [
+                [
+                    item["min_alerts"],
+                    item["operating_cells"],
+                    item["cells_lost_vs_lowest_floor"],
+                    item["substantive_cells"],
+                    _p(item.get("substantive_hold_rate")),
+                    _p(item.get("assigned_headroom_alert_share")),
+                    _p(item.get("covered_snapshot_share")),
+                    _fmt(item.get("cell_threshold_precision")),
+                    _fmt(item.get("cell_threshold_recall")),
+                ]
+                for item in result.development_floor_tradeoff
+            ],
+        )
+        if result.development_floor_tradeoff
+        else "No development floor trade-off recorded."
+    )
+
+    def _band_coverage_table(summary_metrics: dict[str, Any], empty_label: str) -> str:
+        by_band = summary_metrics.get("coverage_by_band") or {}
+        if not by_band:
+            return empty_label
+        return _table(
+            ["TTD band", "rows", "covered rows", "covered share", "alerts", "alert share"],
+            [
+                [
+                    band,
+                    entry["rows"],
+                    entry["covered_rows"],
+                    _p(entry.get("covered_share")),
+                    entry["alerts"],
+                    _p(entry.get("alert_share")),
+                ]
+                for band, entry in by_band.items()
+            ],
+        )
+
+    dev_band_coverage_table = _band_coverage_table(development, "Development folds were not scored.")
+    eval_band_coverage_table = _band_coverage_table(pooled, "Evaluation folds were not scored.")
+    sample_pct_label = f"{config.sample.sample_rate * 100:g} %"
     development_headroom_ttd_table = (
         _table(
             [
@@ -2455,8 +2906,8 @@ the selected calibrator at each headroom, so tables and headline share one model
 ## Per-headroom
 
 Per-headroom rows relabel each test row at a fixed headroom and apply the selected calibrator at
-that headroom; `Brier isotonic` stays as the old per-headroom diagnostic. `BSS clim CI` uses 400
-departure-date cluster-bootstrap replicates.
+that headroom; `Brier isotonic` stays as the old per-headroom diagnostic. `BSS clim CI` uses
+{config.report.metric_bootstrap_replicates} departure-date cluster-bootstrap replicates.
 
 {headroom_table}
 
@@ -2475,25 +2926,37 @@ the prevalence column because it is at logit(p)=0. Cells below `MIN_CELL_ROWS` a
 
 ## Thresholds
 
-Thresholds are chosen per headroom x TTD band on the calibration block's out-of-fold scores: the
-highest recall whose one-sided 95 % Wilson lower bound on precision is at least
-{result.recipe.threshold_floor:g}, with at least {result.recipe.threshold_min_alerts} alerts. A cell
-with no qualifying operating point does not alert. `folds` counts the folds with an operating
-point; the precision and recall columns pool every fold at its own threshold. The test `floor met`
-check uses point-estimate precision; the calibration rule used the Wilson lower bound. That bound
-is **nominal**: it assumes independent rows, while alerts within a departure date share the same
-fare movement. The measured design effect is 1.4-3.2x, and a boundary rule is expected to hold on
-roughly half of new cells. Treat the hold rate as descriptive; a departure-date cluster bound is
-a date-clustered replacement. Cells with fewer than 100 test alerts or under 5 % recall are
-nominal only.
-Cell rows relabel every test row at the cell's headroom; the pooled `cell-threshold`
-precision/recall use each row's assigned headroom. {hold_note}
+Thresholds are chosen per headroom x TTD band on each fold's calibration OOF scores using the
+departure-date cluster-adjusted Wilson `t(G - 1)` bound (`n_eff = alerts / deff`, Kish ANOVA ICC
+floored by the cell ICC, floor {result.recipe.threshold_floor:g}, at least
+{result.recipe.threshold_min_alerts} alerts/fold). A cell has an operating point only when it
+qualifies in at least {config.report.threshold_min_fold_fraction * 100:g} % of folds (3 of 4 for
+evaluation) and spans at least {config.report.threshold_min_dates} distinct calibration departure
+dates; non-operating cells never alert. Nominal Wilson thresholds and recall are shown beside the
+cluster bound for comparison. The headline hold rate covers substantive cells (`>= 100` test alerts
+and `>= 5 %` recall), with thin cells reported separately. Cell rows relabel every test row at the
+cell's headroom; the pooled `cell-threshold` precision/recall and assigned-headroom alert share use
+each row's assigned headroom. {hold_note}
 
 ### Development thresholds
 
 {development_hold_note}
 
 {development_threshold_table}
+
+### Development minimum-alert floor trade-off
+
+{floor_tradeoff_table}
+
+### Assigned-headroom coverage and alert share by TTD band
+
+#### Development
+
+{dev_band_coverage_table}
+
+#### Evaluation
+
+{eval_band_coverage_table}
 
 ### Evaluation thresholds
 
@@ -2518,11 +2981,11 @@ Grouped permutation importance on the pooled development test blocks with each f
 and calibrator: up to 20,000 rows stratified across all development departure dates (about
 {result.importance[0]["rows"] if result.importance else 0} rows from
 {result.importance[0]["departures"] if result.importance else 0} dates here), five repeats, delta
-log loss. The sample is allocated equally per departure date, so the mean is date-weighted, not
-the pooled-block mean; permutation is global across dates. `std`/`min`/`max` are the permutation
-spread across repeats; `date std` is the spread of the per-date mean deltas. The `limit` family is
-the user's headroom, the label's own parameter; read it as a sanity check, not a market driver.
-Within-date permutation and a date-level interval are future refinements.
+log loss. Point estimates and 95 % Student-t / bootstrap intervals target the equal-date-weighted
+mean across development departure dates. Both global permutation and within-date permutation
+(for features varying within a departure date; date-constant features such as `departure_weekday`
+are skipped) are reported. The `limit` family is the user's headroom, the label's own parameter;
+read it as a sanity check, not a market driver.
 
 ### Feature families
 
@@ -2536,9 +2999,9 @@ Within-date permutation and a date-level interval are future refinements.
 
 {sparse_table}
 
-Sparse-era folds cover 24 h-7 d and are thin at the 5 % sample; read them as point estimates.
-The 3-6 September snapshot gap truncates sparse-0831's calibration window; sparse-0907's test
-window starts on 15 September and is thin at the 5 % sample.
+Sparse-era folds cover 24 h-7 d and are thin at the {sample_pct_label} sample; read them as point
+estimates. The 3-6 September snapshot gap truncates sparse-0831's calibration window; sparse-0907's
+test window starts on 15 September and is thin at the {sample_pct_label} sample.
 
 The cutoffs straddle the late-July scrape-cadence ramp and the 13-21 July outage, so
 {train_note} The fixed cutoff list excludes 20 July; gates never skip a fold.
@@ -2598,6 +3061,8 @@ def write_backtest_artifacts(
     predictions_dir.mkdir(parents=True, exist_ok=True)
     predictions_path = predictions_dir / "backtest.parquet"
     _write_predictions(predictions_path, result)
+    predictions_sha256 = _file_sha256(predictions_path)
+    predictions_rows = int(pq.read_metadata(predictions_path).num_rows)
     dataset_manifest = json.loads((out_dir / "dataset_manifest.json").read_text(encoding="utf-8"))
     manifest_view = {
         "runner": runner,
@@ -2647,12 +3112,18 @@ def write_backtest_artifacts(
         "development_threshold_cells": result.development_threshold_cells,
         "threshold_hold_rate": result.threshold_hold_rate,
         "development_threshold_hold_rate": result.development_threshold_hold_rate,
+        "development_floor_tradeoff": result.development_floor_tradeoff,
         "pr_curves": result.pr_curves,
         "development_pr_curves": result.development_pr_curves,
         "selection": result.selection,
         "decision_value": result.decision_value,
         "development_decision_value": result.development_decision_value,
         "importance": result.importance,
+        "predictions_digest": {
+            "path": "predictions/backtest.parquet",
+            "rows": predictions_rows,
+            "sha256": predictions_sha256,
+        },
         "warnings": [*result.warnings, *dataset_manifest.get("warnings", [])],
         "runtime_seconds": result.runtime_seconds,
         "peak_rss_kb": result.peak_rss_kb,
@@ -2668,6 +3139,7 @@ def write_backtest_artifacts(
             out_dir / "forward_predictions.parquet",
             out_dir / "forward_input.parquet",
             out_dir / "forward_smoke.json",
+            out_dir / "forward_eval.json",
             out_dir / "dataset_manifest.json",
             out_dir / "profile.json",
             out_dir / "column_roles.json",
@@ -2675,12 +3147,27 @@ def write_backtest_artifacts(
         if path.is_file()
     )
     runtime = runtime or {}
+    forward_eval_path = out_dir / "forward_eval.json"
+    forward_eval_meta: dict[str, Any] = {}
+    if forward_eval_path.is_file():
+        fe = json.loads(forward_eval_path.read_text(encoding="utf-8"))
+        forward_eval_meta = {
+            "production_estimand": fe.get("production_estimand"),
+            "forward_evidence": fe.get("forward_evidence"),
+            "forward_eval_block": fe.get("eval_block"),
+            "forward_eval_input_sha256": fe.get("input_sha256"),
+            "forward_eval_threshold_table_sha256": fe.get("threshold_table_sha256"),
+        }
     manifest = {
         "runner": runner,
         "git_sha": dataset_manifest.get("git_sha"),
         "git_dirty": dataset_manifest.get("git_dirty"),
         "git_untracked": dataset_manifest.get("git_untracked", []),
         "silver_build_id": dataset_manifest.get("silver_build_id"),
+        "uv_lock_sha256": _lock_sha256(),
+        "package_versions": _package_versions(),
+        "cli_argv": runtime.get("cli_argv") or dataset_manifest.get("cli_argv", []),
+        "threads": runtime.get("threads", dataset_manifest.get("threads")),
         "recipe_sha256": result.recipe.sha256(),
         "config_sha256": config.hash(),
         "feature_spec_sha256": hashlib.sha256(json.dumps(list(spec.names)).encode()).hexdigest(),
@@ -2689,6 +3176,12 @@ def write_backtest_artifacts(
             json.dumps(dataset_manifest.get("dataset_files", []), sort_keys=True).encode("utf-8")
         ).hexdigest(),
         "evaluated_blocks": list(result.evaluated_blocks),
+        **forward_eval_meta,
+        "predictions_digest": {
+            "path": "predictions/backtest.parquet",
+            "rows": predictions_rows,
+            "sha256": predictions_sha256,
+        },
         "runtime": runtime,
         "cache": {
             "dir": result.cache_dir,

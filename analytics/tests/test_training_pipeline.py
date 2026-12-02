@@ -6030,7 +6030,7 @@ def test_threshold_and_decision_helpers_agree_with_the_fold_state(tmp_path: Path
         threshold_min_alerts=5,
     )
     result = fit_fold(recipe, fold, train, calibrate, test, config, spec)
-    rows = _threshold_cells((result,), config, floor=0.2, min_alerts=5)
+    rows = _threshold_cells((result,), config, floor=0.2, min_alerts=5, min_dates=2)
     assert len(rows) == 5 * len(HEADLINE_BANDS)
     assert all("thresholds" in row and "operating_point" in row for row in rows)
     assert all("threshold" not in row for row in rows)

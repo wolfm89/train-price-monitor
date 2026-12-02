@@ -223,6 +223,10 @@ class ReportConfig:
     min_sparse_band_positives: int = 20
     r24_max_tail_hours: int = 4
     r24_max_gap_hours: int = 6
+    threshold_min_fold_fraction: float = 0.75
+    threshold_min_dates: int = 10
+    threshold_min_alert_clusters: int = 2
+    threshold_bound_alpha: float = 0.05
 
     def validate(self) -> None:
         """Validate this configuration section."""
@@ -236,6 +240,14 @@ class ReportConfig:
             raise ConfigError("report.threshold_precision_floor must be in [0, 1]")
         if self.threshold_min_alerts < 1:
             raise ConfigError("report.threshold_min_alerts must be positive")
+        if not 0 < self.threshold_min_fold_fraction <= 1:
+            raise ConfigError("report.threshold_min_fold_fraction must be in (0, 1]")
+        if self.threshold_min_dates < 2:
+            raise ConfigError("report.threshold_min_dates must be at least 2")
+        if self.threshold_min_alert_clusters < 2:
+            raise ConfigError("report.threshold_min_alert_clusters must be at least 2")
+        if not 0 < self.threshold_bound_alpha < 0.5:
+            raise ConfigError("report.threshold_bound_alpha must be in (0, 0.5)")
         if not 2 <= self.calibration_bins <= 50:
             raise ConfigError("report.calibration_bins must be between 2 and 50")
         if self.min_eligible_rows < 0:
@@ -390,8 +402,10 @@ def _int(raw: dict[str, Any], key: str, *, minimum: int | None = None, default: 
     return value
 
 
-def _float(raw: dict[str, Any], key: str) -> float:
+def _float(raw: dict[str, Any], key: str, *, default: float | None = None) -> float:
     """Read a float from a config mapping."""
+    if key not in raw and default is not None:
+        return default
     value = raw.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{key} must be a number")
@@ -559,6 +573,10 @@ def parse_config(raw: dict[str, Any]) -> TrainingConfig:
             min_headroom_positives=_int(report_raw, "min_headroom_positives", minimum=0),
             r24_max_tail_hours=_int(report_raw, "r24_max_tail_hours", minimum=0, default=4),
             r24_max_gap_hours=_int(report_raw, "r24_max_gap_hours", minimum=0, default=6),
+            threshold_min_fold_fraction=_float(report_raw, "threshold_min_fold_fraction", default=0.75),
+            threshold_min_dates=_int(report_raw, "threshold_min_dates", minimum=2, default=10),
+            threshold_min_alert_clusters=_int(report_raw, "threshold_min_alert_clusters", minimum=2, default=2),
+            threshold_bound_alpha=_float(report_raw, "threshold_bound_alpha", default=0.05),
         ),
     )
     config.validate()
