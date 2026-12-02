@@ -211,7 +211,7 @@ const SearchResult: React.FC<Props> = ({
     setSubmitError('');
   };
 
-  const handleConfirmWatch = () => {
+  const handleConfirmWatch = async () => {
     if (pendingToken || !selectedJourney) return;
     if (!isValidLimitPrice()) {
       setLimitError(true);
@@ -225,42 +225,41 @@ const SearchResult: React.FC<Props> = ({
     const expires = new Date(departure);
     expires.setHours(expires.getHours() - 1);
 
-    monitorJourney({
-      userId: user?.['custom:id'],
-      refreshToken: refreshToken,
-      limitPrice: parseLimitPrice(limitPrice),
-      expires: expires,
-      fromId: fromId,
-      toId: toId,
-      departure: departure,
-      options: searchOptions,
-    })
-      .then((result) => {
-        if (result.error) {
-          setSubmitError('Could not save the limit. Please try again.');
-          return;
-        }
-
-        const journeyId = result.data?.monitorJourney?.id;
-        if (!journeyId) {
-          // A success response without an id cannot produce a deeplink. Treat
-          // it as a failure instead of claiming success and leaving "+ Watch"
-          // active, which would invite a duplicate.
-          setSubmitError('Could not save the limit. Please try again.');
-          return;
-        }
-
-        setAddedJourneyIds((prev) => ({ ...prev, [refreshToken]: journeyId }));
-        setFocusToken(refreshToken);
-        setOpenModal(false);
-        addAlert('Journey successfully added to watchlist!', AlertSeverity.Success);
-      })
-      .catch(() => {
-        setSubmitError('Could not save the limit. Please try again.');
-      })
-      .finally(() => {
-        setPendingToken(null);
+    try {
+      const result = await monitorJourney({
+        userId: user?.['custom:id'],
+        refreshToken: refreshToken,
+        limitPrice: parseLimitPrice(limitPrice),
+        expires: expires,
+        fromId: fromId,
+        toId: toId,
+        departure: departure,
+        options: searchOptions,
       });
+
+      if (result.error) {
+        setSubmitError('Could not save the limit. Please try again.');
+        return;
+      }
+
+      const journeyId = result.data?.monitorJourney?.id;
+      if (!journeyId) {
+        // A success response without an id cannot produce a deeplink. Treat
+        // it as a failure instead of claiming success and leaving "+ Watch"
+        // active, which would invite a duplicate.
+        setSubmitError('Could not save the limit. Please try again.');
+        return;
+      }
+
+      setAddedJourneyIds((prev) => ({ ...prev, [refreshToken]: journeyId }));
+      setFocusToken(refreshToken);
+      setOpenModal(false);
+      addAlert('Journey successfully added to watchlist!', AlertSeverity.Success);
+    } catch {
+      setSubmitError('Could not save the limit. Please try again.');
+    } finally {
+      setPendingToken(null);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {

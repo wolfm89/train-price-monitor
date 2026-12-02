@@ -122,7 +122,7 @@ describe('SearchResult watch action', () => {
     expect(mockAddAlert).not.toHaveBeenCalledWith(expect.stringContaining('successfully'), AlertSeverity.Success);
     const input = screen.getByRole('textbox', { name: 'Limit price' });
     expect(input).toHaveValue('80');
-    expect(input).toHaveFocus();
+    await waitFor(() => expect(input).toHaveFocus());
     expect(screen.queryByRole('link', { name: /watchlist/i })).not.toBeInTheDocument();
   });
 
