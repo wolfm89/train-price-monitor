@@ -123,6 +123,19 @@ concurrency 1. It reads bronze and writes silver in the shared scraper bucket. R
 indefinitely; builds keep the newest two. The quality report and thresholds are documented in
 [analytics/README.md](../analytics/README.md) and [operations.md](operations.md).
 
+### Source eras
+
+The silver corpus spans three source eras (audited per build in `source_shift_audit`):
+
+| Era      | Window (UTC)                            | Schema / source   | Notes                                                                                                                                |
+| -------- | --------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `v1`     | `2026-05-22` → `2026-11-13 18:15`       | Schema 1, `dbweb` | Baseline training splits (`departure_date <= 2026-09-30`); no `journey_id`.                                                          |
+| `v2-web` | `2026-11-13 18:15` → `2026-11-23 16:29` | Schema 2, `dbweb` | Adds `journey_id`, `load_factor_ordinal`, `source_profile`; itinerary key continues 99.9 %.                                          |
+| `v2-nav` | `2026-11-23 16:29` onward               | Schema 2, `dbnav` | Navigator API; regional trains rename from numbers (`4524`) to lines (`RE5`), so identical-key continuity is 86 % across the switch. |
+
+See [analytics/README.md](../analytics/README.md) for evaluation blocks (`--eval-block`,
+`--block-qa`) and training isolation rules.
+
 ## Data model
 
 The application uses one DynamoDB table, `TrainPriceMonitor`, with `pk`/`sk` access patterns:
