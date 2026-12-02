@@ -46,7 +46,9 @@ def dataset_code_hash() -> str:
         "model.py",
         "protocol.py",
         "report.py",
+        "scoring.py",
         "selection.py",
+        "statistics.py",
         "study.py",
         "__init__.py",
     }
