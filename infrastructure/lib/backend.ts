@@ -118,10 +118,11 @@ export class Backend extends Construct {
       memorySize: 512,
       environment: {
         ...commonEnvironment,
-        // A user is waiting: two rounds over the two proxy regions, each
-        // invoke capped at 5 s (2 x 2 x 5 s + backoff fits the 24 s budget).
-        DB_MAX_ATTEMPTS: '2',
-        DB_REQUEST_TIMEOUT_MS: '5000',
+        // A user is waiting: one round over the two proxy regions, each invoke
+        // capped at 9 s (1 x 2 x 9 s = 18 s fits the 24 s budget while giving
+        // a cold proxy enough headroom to rotate across multiple TLS profiles).
+        DB_MAX_ATTEMPTS: '1',
+        DB_REQUEST_TIMEOUT_MS: '9000',
         DB_MIN_GAP_MS: '300',
         // API Gateway cuts the integration at 29 s; leave 5 s for start-up.
         DB_TOTAL_BUDGET_MS: '24000',

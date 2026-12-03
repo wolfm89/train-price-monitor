@@ -195,9 +195,10 @@ What works is Node's own `https` client with a browser-like cipher list. DB matc
 ClientHello, so the exact list and order is what passes: Firefox, Safari, a full Chrome list,
 TLS-1.3-only and TLS-1.2-only orders all returned 201/200 on the real tagesbestpreis POST and the
 locations endpoint, from a residential IP and from Lambda in eu-central-1. Node's default order and
-the public 2026-10-20 Chrome order are refused. The transport carries six profiles, tries them in
-the `DB_TLS_PROFILES` order (default `chrome,legacy,firefox,safari,tls13,tls12`) and rotates on a
-refusal; a `429` is retried with backoff.
+the public 2026-10-20 Chrome order are refused. The transport carries 13 profiles across varied
+cipher lists, ECDH curve groups and TLS versions, tries them in the `DB_TLS_PROFILES` order
+(default `chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2,chrome,legacy,firefox,safari,tls13,tls12`)
+and rotates on a `403`/`452` refusal; a `429` is retried with backoff.
 
 The transport sends only the minimal headers DB accepts; db-vendo-client's own User-Agent and
 correlation headers turn an accepted request into a 403. Pacing is measured too: 6 parallel calls
@@ -231,9 +232,11 @@ small. This is a different AWS egress, not a vendor proxy: no VPC, NAT, alarm or
 
 On 2026-11-27 the Navigator API refused the pinned `tls12` ClientHello with `452 OPS_BLOCKED` in
 every tested region while `chrome` and `legacy` still returned 200 from the same IP, and the
-booking endpoints returned `429` under sustained load. The transport therefore starts with the
-working fingerprints instead of a fixed one and records the winner per region; the poller's 3.5 s
-pacing remains the floor for the rate limit.
+booking endpoints returned `429` under sustained load. On 2026-12-03 all six profiles sharing
+`ecdhCurve: X25519:P-256:P-384` were refused with `452 OPS_BLOCKED` across both regions while
+profiles with varied cipher orders and ECDH curve groups still passed. The transport therefore
+maintains 13 diverse profiles across curves, cipher orders and TLS versions, records the winner per
+region, and keeps the poller's 3.5 s pacing as the floor for the rate limit.
 
 ## Design decisions
 

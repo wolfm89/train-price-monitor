@@ -425,6 +425,8 @@ const TLS_PROFILES: TlsProfile[] = [
   },
 ];
 
+export const TLS_PROFILE_NAMES: readonly string[] = TLS_PROFILES.map((profile) => profile.name);
+
 export const DEFAULT_PROFILE_ORDER =
   'chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2,chrome,legacy,firefox,safari,tls13,tls12';
 
@@ -722,15 +724,18 @@ async function invokeProxy(
 
   // The SDK has no request timeout by default. Bound the invoke by the
   // per-attempt timeout and the caller's remaining budget so a slow proxy cannot
-  // hold a user request past the API Gateway cap.
+  // hold a user request past the API Gateway cap, and reserve 1 s of invoke/
+  // serialization headroom so the proxy returns its structured response before
+  // AbortSignal cuts off the call.
   const requestTimeout = proxyInvokeTimeout(deadline);
+  const proxyTimeoutMs = Math.max(1_000, requestTimeout - 1_000);
   const payload = JSON.stringify({
     url,
     method: init.method ?? 'GET',
     headers: init.headers ?? {},
     body: init.body,
     acceptEncoding: 'gzip',
-    timeoutMs: requestTimeout,
+    timeoutMs: proxyTimeoutMs,
     ...(profile ? { profile } : {}),
   });
   const result = await lambdaClientFor(target.region).send(
@@ -995,7 +1000,7 @@ async function directFetch(url: string, init: FetchInit, deadline: number): Prom
           // directOnce rejects when < 1000 ms remain: stop before sleeping so we
           // keep the 403/452 response instead of replacing it with a budget error.
           if (index === candidates.length - 1 || deadline - Date.now() < 1_000 + rotationGapMs) break;
-          // Space the profile attempts: six immediate ClientHellos from the
+          // Space the profile attempts: repeated immediate ClientHellos from the
           // same egress look like a burst to DB's rate limiter.
           await sleep(rotationGapMs);
           continue;

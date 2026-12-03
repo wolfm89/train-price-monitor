@@ -69,8 +69,9 @@ Useful values:
   `TrainPriceMonitor-DbProxy` function name. Removing a region from the list leaves its stack
   deployed; delete it explicitly, e.g.
   `aws cloudformation delete-stack --region eu-central-1 --stack-name DbProxyStack-eu-central-1`.
-- `CDK_DB_TLS_PROFILES` sets the fingerprint order (`chrome,legacy,firefox,safari,tls13,tls12`
-  default). DB changes the accepted order over time; keep several entries and do not pin one.
+- `CDK_DB_TLS_PROFILES` sets the fingerprint order (13 profiles by default, starting with
+  `chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2`). DB changes the accepted order over
+  time; keep several entries and do not pin one.
 
 ## Bootstrap
 
