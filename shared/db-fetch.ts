@@ -134,7 +134,7 @@ export interface DbTransportStats {
   retries: number;
   breakerOpened: number;
   breakerSkips: number;
-  /** Fingerprint blocks (452/OPS_BLOCKED) or proxy-reported DbThrottledError. */
+  /** Edge/WAF refusals (403/452) or proxy-reported DbThrottledError. */
   blocks: number;
   /** The proxy rejected an invoke because its concurrency limit was full. */
   proxyBusy: number;
@@ -355,7 +355,7 @@ function configuredProfileOrder(): TlsProfile[] {
   return ordered;
 }
 
-/** Profiles that recently answered OPS_BLOCKED, with the time they may be retried. */
+/** Profiles that recently answered 403/452, with the time they may be retried. */
 const blockedProfiles = new Map<string, number>();
 const agents = new Map<string, https.Agent>();
 
@@ -403,20 +403,20 @@ function markProfileBlocked(profile: TlsProfile, scope: string): void {
   );
 }
 
-/** Preferred order first, skipping profiles that recently answered OPS_BLOCKED for this endpoint. */
+/** Preferred order first, skipping profiles that recently answered 403/452 for this endpoint. */
 function availableProfiles(scope: string): TlsProfile[] {
   return configuredProfileOrder().filter((profile) => !isProfileBlocked(profile, scope));
 }
 
-function isFingerprintBlocked(status: number, bodyText: string): boolean {
-  // The bahn.de web API answers 403; the DB Navigator API answers 452. A 452
-  // is always the edge's block code, even if the body changes, so rotate on it
-  // unconditionally. A 403 only means "blocked" with the OPS_BLOCKED body.
-  return status === 452 || (status === 403 && /OPS_BLOCKED/i.test(bodyText));
+function isFingerprintBlocked(status: number, _bodyText = ''): boolean {
+  // DB's public endpoints do not use user auth: both 452 and 403 (with or
+  // without OPS_BLOCKED in the body) indicate an edge/WAF refusal that should
+  // rotate TLS profiles and fail over to the next proxy region.
+  return status === 452 || status === 403;
 }
 
 /** A refusal that says nothing about the request itself: DB is throttling or blocking this client. */
-export function isThrottled(status: number, bodyText: string): boolean {
+export function isThrottled(status: number, bodyText = ''): boolean {
   return status === 429 || isFingerprintBlocked(status, bodyText);
 }
 
@@ -537,6 +537,12 @@ function directOnce(
 type LambdaSdk = typeof import('@aws-sdk/client-lambda');
 let lambdaSdk: LambdaSdk | null = null;
 const lambdaClients = new Map<string, InstanceType<LambdaSdk['LambdaClient']>>();
+
+/** Test hook to inject a fake Lambda SDK without monkeypatching AWS SDK prototypes. */
+export function setLambdaSdkForTest(sdk: LambdaSdk | null): void {
+  lambdaSdk = sdk;
+  lambdaClients.clear();
+}
 
 interface ProxyTarget {
   arn: string;
@@ -813,7 +819,7 @@ async function proxyFetch(
       if (index < available.length - 1) stats.retries++;
     }
 
-    if (round < maxRounds - 1 && Date.now() < deadline) {
+    if (round < maxRounds - 1 && Date.now() < deadline && availableProxyTargets(targets, scope).length > 0) {
       stats.retries++;
       const backoff = sawRateLimit
         ? intFromEnv('DB_RATE_LIMIT_BACKOFF_MS', 5000)
@@ -822,14 +828,18 @@ async function proxyFetch(
     }
   }
 
+  const allRegionsUnhealthy = availableProxyTargets(targets, scope).length === 0;
+
   if (attempted === 0) {
-    // Every region is cooling down for this endpoint. Nothing new was learned
-    // about DB, so fail fast without extending the breaker.
+    // Every region is already cooling down for this endpoint: open the breaker
+    // so callers and PollerThrottled (breakerOpened) observe the unrecovered outage.
+    openBreaker();
     throw new DbThrottledError();
   }
 
-  if (sawBlocked && !sawRateLimit && !sawNonThrottleFailure && !sawBusy) {
-    // A block with no other signal: stop the caller immediately.
+  if (sawBlocked && allRegionsUnhealthy && !sawRateLimit && !sawBusy) {
+    // Every proxy region is now refused/unhealthy (all-blocked or mixed block + failure):
+    // open the breaker and stop the caller immediately.
     openBreaker();
     throw new DbThrottledError();
   }
@@ -867,7 +877,7 @@ async function directFetch(url: string, init: FetchInit, deadline: number): Prom
     try {
       const candidates = availableProfiles(scope);
       if (candidates.length === 0) {
-        // Every profile is cooling down after OPS_BLOCKED; do not spend the
+        // Every profile is cooling down after 403/452; do not spend the
         // budget on another guaranteed refusal. The caller must stop the batch.
         stats.directThrottled++;
         allProfilesBlocked = true;
@@ -893,10 +903,13 @@ async function directFetch(url: string, init: FetchInit, deadline: number): Prom
         if (isFingerprintBlocked(response.status, bodyText)) {
           stats.blocks++;
           markProfileBlocked(profile, scope);
-          if (index === candidates.length - 1 || Date.now() >= deadline) break;
+          const rotationGapMs = intFromEnv('DB_PROFILE_ROTATION_GAP_MS', 250);
+          // directOnce rejects when < 1000 ms remain: stop before sleeping so we
+          // keep the 403/452 response instead of replacing it with a budget error.
+          if (index === candidates.length - 1 || deadline - Date.now() < 1_000 + rotationGapMs) break;
           // Space the profile attempts: six immediate ClientHellos from the
           // same egress look like a burst to DB's rate limiter.
-          await sleep(Math.min(intFromEnv('DB_PROFILE_ROTATION_GAP_MS', 250), Math.max(0, deadline - Date.now())));
+          await sleep(rotationGapMs);
           continue;
         }
 
@@ -904,7 +917,7 @@ async function directFetch(url: string, init: FetchInit, deadline: number): Prom
           response.status === 429 &&
           throttleRotations < maxThrottleRotations &&
           index < candidates.length - 1 &&
-          Date.now() < deadline
+          deadline - Date.now() >= 1_000
         ) {
           throttleRotations++;
           continue;
@@ -924,7 +937,7 @@ async function directFetch(url: string, init: FetchInit, deadline: number): Prom
       }
 
       const throttled = isThrottled(response.status, bodyText);
-      // Only 2xx is a success. A 5xx is a transient failure; a plain 400/403 is a
+      // Only 2xx is a success. A 5xx is a transient failure; a 400/404 is a
       // failure too (counting it as directOk would keep PollerNoPrices green while
       // nothing is scraped). Non-retryable responses are still returned to the
       // caller so db-vendo can surface them.

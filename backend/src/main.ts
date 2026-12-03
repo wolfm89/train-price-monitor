@@ -11,6 +11,7 @@ import { authClaimsFromRequest } from './lib/auth';
 import { CORS_ALLOWED_HEADERS, CORS_METHODS, corsHeaders, parseAllowedOrigins, requestOrigin } from './lib/cors';
 import { DEFAULT_PORT } from './lib/devDefaults';
 import { graphqlErrorLogEntry, redactEmails } from './lib/redact';
+import { parsePositiveInt, shouldDropExhaustedScheduledMessage } from './lib/sqsSchedule';
 import { takeDbTransportStats } from '../../shared/db-fetch';
 import typeDefs from './schema/schema.generated.json';
 
@@ -142,21 +143,30 @@ export const handler = async (event: APIGatewayProxyEventV2 | SQSEvent, context:
     });
 
     if (isSQSEvent(event)) {
-      const body = event.Records[0]?.body || '{}';
+      const record = event.Records[0];
+      const body = record?.body || '{}';
+      const receiveCount = record?.attributes?.ApproximateReceiveCount;
+      const maxReceiveCount = parsePositiveInt(process.env.SQS_MAX_RECEIVE_COUNT, 3);
       let query = 'mutation { updateJourneyMonitors }';
       let variables: Record<string, unknown> = {};
+      let hasExplicitQuery = false;
 
       try {
         const parsed = JSON.parse(body);
-        if (parsed.query) {
+        if (typeof parsed.query === 'string' && parsed.query.trim()) {
           query = parsed.query;
           variables = parsed.variables || {};
+          hasExplicitQuery = true;
         }
       } catch {
         logger.warn('Failed to parse SQS message body', { bodyLength: body.length });
       }
 
-      logger.info('Processing SQS message', { query, hasVariables: Object.keys(variables).length > 0 });
+      logger.info('Processing SQS message', {
+        query,
+        hasVariables: Object.keys(variables).length > 0,
+        receiveCount: parsePositiveInt(receiveCount, 1),
+      });
 
       let result: ExecutionResult | undefined;
       let executeError: unknown;
@@ -185,6 +195,21 @@ export const handler = async (event: APIGatewayProxyEventV2 | SQSEvent, context:
           error: redactEmails(executeError instanceof Error ? executeError.message : String(executeError)),
           transport,
         });
+        if (
+          shouldDropExhaustedScheduledMessage(
+            query,
+            hasExplicitQuery,
+            receiveCount,
+            maxReceiveCount,
+            event.Records.length
+          )
+        ) {
+          logger.warn('Dropping exhausted scheduled SQS message so the next tick supersedes it', {
+            receiveCount: parsePositiveInt(receiveCount, 1),
+            maxReceiveCount,
+          });
+          return { statusCode: 200, body: '' };
+        }
         throw executeError;
       }
 
@@ -195,6 +220,21 @@ export const handler = async (event: APIGatewayProxyEventV2 | SQSEvent, context:
           errors: result.errors.map((error) => ({ message: redactEmails(error.message), path: error.path })),
           transport,
         });
+        if (
+          shouldDropExhaustedScheduledMessage(
+            query,
+            hasExplicitQuery,
+            receiveCount,
+            maxReceiveCount,
+            event.Records.length
+          )
+        ) {
+          logger.warn('Dropping exhausted scheduled SQS message so the next tick supersedes it', {
+            receiveCount: parsePositiveInt(receiveCount, 1),
+            maxReceiveCount,
+          });
+          return { statusCode: 200, body: '' };
+        }
         // Throw so SQS retries the message (up to maxReceiveCount) before routing to the DLQ.
         // Expected outcomes like stale journeys are handled inside the resolver without errors,
         // so anything reaching here is a genuine transient failure worth retrying.

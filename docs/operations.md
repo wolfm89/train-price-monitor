@@ -17,21 +17,22 @@ an HTTPS subscription that answers `SubscriptionConfirmation`.
 
 ## Alarms
 
-| Alarm                             | What it means                                                                               |
-| --------------------------------- | ------------------------------------------------------------------------------------------- |
-| `TPM-Scraper-PollerNotRunning`    | No poller invocation for 45 minutes; missing data is treated as breaching.                  |
-| `TPM-Scraper-PollerErrors`        | The poller Lambda is failing.                                                               |
-| `TPM-Scraper-PollerThrottledByDb` | The poller saw DB fingerprint blocks in two consecutive runs; the proxy egress is refused.  |
-| `TPM-Scraper-PollerNoPrices`      | No target has returned prices for 45 minutes.                                               |
-| `TPM-Scraper-PollerBatchAborted`  | A run hit the 240 s abort; the log line, not a raw duration threshold.                      |
-| `TPM-Scraper-HydratorErrors`      | The nightly hydrator failed: no new scrape targets are being seeded.                        |
-| `TPM-App-SearchErrors`            | GraphQL search errors in the API.                                                           |
-| `TPM-App-RefresherErrors`         | The hourly/daily SQS worker failed in two consecutive hourly periods.                       |
-| `TPM-App-SearchThrottled`         | The GraphQL Lambda is being throttled (account concurrency limit reached).                  |
-| `TPM-App-RefresherDLQ`            | A refresh message reached the dead-letter queue. Investigate, then purge; it stays 14 days. |
+| Alarm                             | What it means                                                                             |
+| --------------------------------- | ----------------------------------------------------------------------------------------- |
+| `TPM-Scraper-PollerNotRunning`    | No poller invocation for 45 minutes; missing data is treated as breaching.                |
+| `TPM-Scraper-PollerErrors`        | The poller Lambda is failing.                                                             |
+| `TPM-Scraper-PollerThrottledByDb` | The poller DB circuit breaker opened in two consecutive runs (all proxy regions refused). |
+| `TPM-Scraper-PollerNoPrices`      | No target has returned prices for 45 minutes.                                             |
+| `TPM-Scraper-PollerBatchAborted`  | A run hit the 240 s abort; the log line, not a raw duration threshold.                    |
+| `TPM-Scraper-HydratorErrors`      | The nightly hydrator failed: no new scrape targets are being seeded.                      |
+| `TPM-App-SearchErrors`            | GraphQL search errors in the API.                                                         |
+| `TPM-App-RefresherErrors`         | The hourly/daily SQS worker failed in two consecutive hourly periods.                     |
+| `TPM-App-SearchThrottled`         | The GraphQL Lambda is being throttled (account concurrency limit reached).                |
+| `TPM-App-RefresherDLQ`            | A queued worker task (e.g. notification email) reached the DLQ. Investigate, then purge.  |
 
 Ten alarms: the hydrator-errors alarm covers the nightly seed. Region failovers are shown on the
-dashboards (`TransportRegionRotations`) but are not alarmed: failing over is expected behavior.
+`TrainPriceMonitor-App` dashboard (`TransportRegionRotations`, combining API, refresher and poller
+rotations) but are not alarmed: failing over is expected behavior.
 
 Do not add an eleventh alarm or custom metric without accepting the cost. Do not use metric math,
 Metrics Insights or anomaly-detection bands in alarms; they are billed differently from the free
@@ -43,8 +44,9 @@ alarm metrics.
   scrapes, pipeline errors, DB breaker opens, price rows written, S3 storage and the last failed
   scrapes.
 - `TrainPriceMonitor-App`: API p50/p90/p99 and integration latency, requests, GraphQL errors, 4xx/5xx,
-  refresher duration and errors, Lambda throttles, DLQ depth/age, SES sends/deliveries/bounces/
-  complaints and a diagnostics table for both log groups.
+  refresher duration and errors, Lambda throttles, DLQ depth/age, `TransportRegionRotations` (API,
+  refresher and poller combined), SES sends/deliveries/bounces/complaints and a diagnostics table
+  for both log groups.
 
 Both dashboards follow Google's Four Golden Signals: one row each for latency, traffic, errors and
 saturation, plus alarm state. The app dashboard uses p50 < 200 ms as the interactive SLO, p99 < 8 s
@@ -75,12 +77,14 @@ then.
 
 1. Check the poller transport counters (`directThrottled`, `blocks`, `breakerOpened`,
    `regionRotations`, `profileRotations`) and the `DbProxyStack` log group in both regions. `blocks`
-   counts 452/OPS_BLOCKED; a 429 is a rate limit and is retried with backoff.
+   counts 403/452 edge refusals; a 429 is a rate limit and is retried with backoff.
 2. The backend reaches the Navigator API through the proxied regions; the transport tries the
    healthiest region and the configured fingerprint order.
-3. On a proxy block the poller ends the batch; untouched targets are retried by the next run. Do not
-   raise `SCRAPER_BATCH_SIZE`. A few `directThrottled` retries per run are normal; the alarm fires
-   when `blocks` is non-zero in two consecutive runs.
+3. When all proxy regions are blocked (circuit breaker opens), the poller ends the batch; untouched
+   targets are retried by the next run. Do not raise `SCRAPER_BATCH_SIZE`. Single-region blocks that
+   fail over cleanly show up in `TransportRegionRotations` on `TrainPriceMonitor-App`;
+   `TPM-Scraper-PollerThrottledByDb` fires only when `breakerOpened` is non-zero in two consecutive
+   runs (all proxy regions refused or throttled).
 4. DB can refuse a fingerprint that worked earlier: on 2026-11-27 `tls12` returned `452 OPS_BLOCKED`
    while `chrome` and `legacy` returned 200 from the same IP. The `tlsProfile` field in the poller's
    transport counters shows the current winner. If every fingerprint is refused, update
@@ -111,8 +115,15 @@ then.
 
 ### Refresher errors or DLQ
 
-1. Inspect the DLQ message and the refresher logs; the message is a GraphQL mutation.
-2. Common causes are expired DB access, a missing journey, or a notification/SES failure.
+1. Hourly `updateJourneyMonitors` ticks run at `:05` UTC, retry up to `SQS_MAX_RECEIVE_COUNT` (3)
+   times (`240 s` visibility timeout, keeping all retries inside one UTC clock hour), and drop on
+   the final attempt so the next hourly tick supersedes them. Persistent multi-hour outages alert
+   via `TPM-App-RefresherErrors` (aligned to UTC clock hours via `WallClockWindow`, auto-clearing on
+   recovery). Messages in `TPM-App-RefresherDLQ` are therefore failed user tasks
+   (`sendEmailNotification`), daily Cognito cleanup (`deleteUnconfirmedSignups`), or malformed
+   messages.
+2. Inspect the DLQ message and the refresher logs; common causes are a notification/SES failure, a
+   missing journey, or expired DB access across all proxy regions.
 3. Fix the cause, redrive if appropriate, and purge old messages after investigating. The DLQ
    retains messages for 14 days.
 
