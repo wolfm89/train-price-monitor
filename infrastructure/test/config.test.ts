@@ -57,7 +57,7 @@ describe('shared configuration', () => {
       jest.resetModules();
       let config = await import('../lib/config');
       expect(config.DB_PROXY_REGIONS).toEqual(['us-east-1', 'eu-central-1']);
-      expect(config.DB_TLS_PROFILES.split(',')[0]).toBe('chrome');
+      expect(config.DB_TLS_PROFILES.split(',')[0]).toBe('chacha');
 
       process.env.CDK_DB_PROXY_REGIONS = 'eu-west-1, us-west-2';
       process.env.CDK_DB_TLS_PROFILES = 'legacy,chrome';

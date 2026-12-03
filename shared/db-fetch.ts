@@ -41,7 +41,7 @@
  *  DB_BREAKER_THRESHOLD           consecutive failed requests that open the breaker (default 3)
  *  DB_BREAKER_COOLDOWN_MS         how long the breaker stays open (default 180000)
  *  DB_REGION_COOLDOWN_MS          how long a proxy region is skipped after a refusal (default 120000)
- *  DB_TLS_PROFILES                comma-separated profile order (default chrome,legacy,firefox,safari,tls13,tls12)
+ *  DB_TLS_PROFILES                comma-separated profile order (default chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2,chrome,legacy,firefox,safari,tls13,tls12)
  *  DB_TLS_PROFILE                 legacy alias: put this profile first
  *  DB_PROFILE_BLOCK_COOLDOWN_MS   how long a refused profile is skipped (default 900000)
  *  DB_PROFILE_THROTTLE_ROTATIONS  extra profiles tried after a 429 (default 2)
@@ -255,11 +255,95 @@ function recordFailure(): void {
 interface TlsProfile {
   name: string;
   ciphers: string;
+  /** Optional OpenSSL supported-groups list; omitted uses OpenSSL's default groups. */
+  ecdhCurve?: string;
   minVersion?: 'TLSv1.2' | 'TLSv1.3';
   maxVersion?: 'TLSv1.2' | 'TLSv1.3';
 }
 
+const DEFAULT_ECDH = 'X25519:P-256:P-384';
+
 const TLS_PROFILES: TlsProfile[] = [
+  {
+    name: 'chacha',
+    ciphers: [
+      'TLS_CHACHA20_POLY1305_SHA256',
+      'TLS_AES_128_GCM_SHA256',
+      'TLS_AES_256_GCM_SHA384',
+      'ECDHE-ECDSA-CHACHA20-POLY1305',
+      'ECDHE-RSA-CHACHA20-POLY1305',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+    ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
+  },
+  {
+    name: 'firefox2',
+    ciphers: [
+      'TLS_AES_128_GCM_SHA256',
+      'TLS_CHACHA20_POLY1305_SHA256',
+      'TLS_AES_256_GCM_SHA384',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+      'ECDHE-ECDSA-CHACHA20-POLY1305',
+      'ECDHE-RSA-CHACHA20-POLY1305',
+      'ECDHE-ECDSA-AES256-GCM-SHA384',
+      'ECDHE-RSA-AES256-GCM-SHA384',
+    ].join(':'),
+  },
+  {
+    name: 'safari2',
+    ciphers: [
+      'TLS_AES_256_GCM_SHA384',
+      'TLS_CHACHA20_POLY1305_SHA256',
+      'TLS_AES_128_GCM_SHA256',
+      'ECDHE-ECDSA-AES256-GCM-SHA384',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES256-GCM-SHA384',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+      'ECDHE-ECDSA-CHACHA20-POLY1305',
+      'ECDHE-RSA-CHACHA20-POLY1305',
+    ].join(':'),
+  },
+  {
+    name: 'p256',
+    ciphers: [
+      'TLS_AES_128_GCM_SHA256',
+      'TLS_AES_256_GCM_SHA384',
+      'TLS_CHACHA20_POLY1305_SHA256',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+    ].join(':'),
+    ecdhCurve: 'P-256:P-384:X25519',
+  },
+  {
+    name: 'tls13open',
+    ciphers: ['TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256'].join(':'),
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+  },
+  {
+    name: 'tls12chacha',
+    ciphers: [
+      'ECDHE-ECDSA-CHACHA20-POLY1305',
+      'ECDHE-RSA-CHACHA20-POLY1305',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+    ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+  },
+  {
+    name: 'legacy2',
+    ciphers: [
+      'TLS_AES_128_GCM_SHA256',
+      'TLS_AES_256_GCM_SHA384',
+      'TLS_CHACHA20_POLY1305_SHA256',
+      'ECDHE-ECDSA-AES128-GCM-SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256',
+    ].join(':'),
+  },
   {
     name: 'firefox',
     ciphers: [
@@ -273,6 +357,7 @@ const TLS_PROFILES: TlsProfile[] = [
       'ECDHE-ECDSA-AES256-GCM-SHA384',
       'ECDHE-RSA-AES256-GCM-SHA384',
     ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
   },
   {
     name: 'safari',
@@ -287,6 +372,7 @@ const TLS_PROFILES: TlsProfile[] = [
       'ECDHE-ECDSA-CHACHA20-POLY1305',
       'ECDHE-RSA-CHACHA20-POLY1305',
     ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
   },
   {
     name: 'chrome',
@@ -301,10 +387,12 @@ const TLS_PROFILES: TlsProfile[] = [
       'ECDHE-ECDSA-CHACHA20-POLY1305',
       'ECDHE-RSA-CHACHA20-POLY1305',
     ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
   },
   {
     name: 'tls13',
     ciphers: ['TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256'].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
     minVersion: 'TLSv1.3',
     maxVersion: 'TLSv1.3',
   },
@@ -318,13 +406,13 @@ const TLS_PROFILES: TlsProfile[] = [
       'ECDHE-ECDSA-CHACHA20-POLY1305',
       'ECDHE-RSA-CHACHA20-POLY1305',
     ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
     minVersion: 'TLSv1.2',
     maxVersion: 'TLSv1.2',
   },
   {
-    // The public 2026-10-20 workaround list. DB blocked it on 2026-10-21, but
-    // blocks have lifted before; on 2026-11-27 it was accepted again, so it is
-    // part of the rotation rather than a dead last resort.
+    // The public 2026-10-20 workaround list. DB blocked it on 2026-10-21 and
+    // 2026-12-03, but blocks have lifted before; keep it in the rotation tail.
     name: 'legacy',
     ciphers: [
       'TLS_AES_128_GCM_SHA256',
@@ -333,10 +421,12 @@ const TLS_PROFILES: TlsProfile[] = [
       'ECDHE-ECDSA-AES128-GCM-SHA256',
       'ECDHE-RSA-AES128-GCM-SHA256',
     ].join(':'),
+    ecdhCurve: DEFAULT_ECDH,
   },
 ];
 
-const DEFAULT_PROFILE_ORDER = 'chrome,legacy,firefox,safari,tls13,tls12';
+export const DEFAULT_PROFILE_ORDER =
+  'chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2,chrome,legacy,firefox,safari,tls13,tls12';
 
 /** Profiles in the order they should be tried: explicit override, active winner, configured order. */
 function configuredProfileOrder(): TlsProfile[] {
@@ -367,9 +457,7 @@ function agentFor(profile: TlsProfile): https.Agent {
     keepAlive: true,
     maxSockets: 2,
     ciphers: profile.ciphers,
-    // Browser-like group order; Node's default differs. Keep it aligned with
-    // the cipher impersonation.
-    ecdhCurve: 'X25519:P-256:P-384',
+    ...(profile.ecdhCurve ? { ecdhCurve: profile.ecdhCurve } : {}),
     ALPNProtocols: ['http/1.1'],
     ...(profile.minVersion ? { minVersion: profile.minVersion } : {}),
     ...(profile.maxVersion ? { maxVersion: profile.maxVersion } : {}),
