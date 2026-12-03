@@ -305,10 +305,12 @@ export const DB_PROXY_FUNCTION_NAME = `${APP_NAME}-DbProxy`;
 
 /**
  * TLS fingerprints the transport tries, in order. DB accepts different orders
- * over time: `chrome` and `legacy` answered 200 on 2026-11-27 while `tls12`
- * (the previous fixed choice) was refused with `452 OPS_BLOCKED`.
+ * over time: on 2026-12-03 all six legacy `X25519:P-256:P-384` profiles were
+ * refused with `452 OPS_BLOCKED`, while varied cipher/curve profiles passed.
  */
-export const DB_TLS_PROFILES = process.env.CDK_DB_TLS_PROFILES?.trim() || 'chrome,legacy,firefox,safari,tls13,tls12';
+export const DB_TLS_PROFILES =
+  process.env.CDK_DB_TLS_PROFILES?.trim() ||
+  'chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2,chrome,legacy,firefox,safari,tls13,tls12';
 
 /** Poller DB pacing; shared by the stack and the safety-margin test. */
 export const POLLER_DB_GAP_MS = 3_500;

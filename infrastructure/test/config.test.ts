@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { PUSHOVER_FORWARDER_SOURCE } from '../lib/alerting';
 import {
   ALERT_TOPIC_NAME,
@@ -57,7 +60,10 @@ describe('shared configuration', () => {
       jest.resetModules();
       let config = await import('../lib/config');
       expect(config.DB_PROXY_REGIONS).toEqual(['us-east-1', 'eu-central-1']);
-      expect(config.DB_TLS_PROFILES.split(',')[0]).toBe('chrome');
+      const sharedSource = fs.readFileSync(path.join(__dirname, '..', '..', 'shared', 'db-fetch.ts'), 'utf8');
+      const sharedMatch = sharedSource.match(/export const DEFAULT_PROFILE_ORDER\s*=\s*\n?\s*'([^']+)'/);
+      expect(sharedMatch?.[1]).toBeDefined();
+      expect(config.DB_TLS_PROFILES).toBe(sharedMatch![1]);
 
       process.env.CDK_DB_PROXY_REGIONS = 'eu-west-1, us-west-2';
       process.env.CDK_DB_TLS_PROFILES = 'legacy,chrome';

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
+  DEFAULT_PROFILE_ORDER,
   DbThrottledError,
+  TLS_PROFILE_NAMES,
   decodeProxyBody,
   fetch as dbFetch,
   isProxyBusyError,
@@ -53,6 +55,16 @@ test('classifies throttling DB statuses', () => {
   assert.equal(isThrottled(400, '{"error":"bad request"}'), false);
   assert.equal(isThrottled(404, '{"error":"not found"}'), false);
   assert.equal(isThrottled(500, ''), false);
+});
+
+test('all default TLS profile names match TLS_PROFILES 1:1, are unique, and match the proxy hint regex', () => {
+  const names = DEFAULT_PROFILE_ORDER.split(',');
+  assert.equal(new Set(names).size, names.length);
+  assert.deepEqual([...names].sort(), [...TLS_PROFILE_NAMES].sort());
+  assert.ok(names.length >= 10);
+  for (const name of names) {
+    assert.match(name, /^[a-z0-9]{3,12}$/);
+  }
 });
 
 const PROXY_US = 'arn:aws:lambda:us-east-1:111111111111:function:proxy-us';

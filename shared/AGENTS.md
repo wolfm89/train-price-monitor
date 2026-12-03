@@ -49,9 +49,10 @@ tries the healthiest region first, fails over on a refusal, retries a 429 with b
 refused region for `DB_REGION_COOLDOWN_MS` (2 min). `DB_PROXY_REGION` is only the hint for a single unparsable ARN.
 
 **Dynamic fingerprints.** DB matches the TLS ClientHello and changes which order it accepts without
-notice: `tls12` worked on 2026-11-25 and was refused again on 2026-11-27, while `chrome` and
-`legacy` still returned 200. `DB_TLS_PROFILES` is the ordered list (default
-`chrome,legacy,firefox,safari,tls13,tls12`). The transport rotates on `403`/`452` refusals _and_
+notice: `tls12` was refused on 2026-11-27, and all six `X25519:P-256:P-384` profiles were refused
+on 2026-12-03 while varied cipher/curve profiles still passed. `DB_TLS_PROFILES` is the ordered
+list (13 profiles across varied cipher lists, ECDH curve groups and TLS versions, starting with
+`chacha,firefox2,safari2,p256,tls13open,tls12chacha,legacy2`). The transport rotates on `403`/`452` refusals _and_
 on a `429`, remembers the winner for the environment, and skips a refused profile for
 `DB_PROFILE_BLOCK_COOLDOWN_MS` (15 min). The proxy accepts the winner as a per-invocation hint and
 reports `usedProfile` back, so each region keeps its own sticky fingerprint. If every option is
