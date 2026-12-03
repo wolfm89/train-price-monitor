@@ -46,9 +46,9 @@ human-only AWS deploy (it builds the bundles first); the Floci deploy below is a
   (40 calls) every 15 minutes. That is about 1,920 scrapes a day against the ~1,654 the TTD intervals
   need, so the backlog drains.
 - Raise `SCRAPER_BATCH_SIZE` only while the `transport` counters in the "Poller finished" log show
-  zero `blocks` and no batch aborts. A few `directThrottled` retries are normal through the proxy;
-  `TPM-Scraper-PollerThrottledByDb` fires when `blocks` is non-zero in two runs. `breakerOpened` is
-  diagnostic and can also count consecutive 429s.
+  zero `blocks` and no batch aborts. Single-region blocks that fail over cleanly are visible in
+  `TransportRegionRotations` (on `TrainPriceMonitor-App`); `TPM-Scraper-PollerThrottledByDb` fires
+  when `breakerOpened` is non-zero in two consecutive runs (all proxy regions refused or throttled).
 - The poller uses the same regional DB proxies and fingerprint rotation as the backend. On
   `DbThrottledError` it ends the batch and leaves the rest for the next run.
 - Do not raise concurrency or reduce the gap to make a deadline; it gets the IP a longer ban.

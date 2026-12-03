@@ -54,10 +54,14 @@ application, scraper and analytics stacks. Deployment details are in [deployment
 
 **Hourly and daily work**
 
-- An EventBridge rule sends an `updateJourneyMonitors` message to SQS every hour. The refresher
-  Lambda consumes one message at a time (visibility timeout 180 s, DLQ after three receives), updates
-  each journey's cached price and creates a `PRICE_ALERT` when the current fare is **at or above** the
-  user's limit. Email is sent through SES only when the user has email notifications enabled.
+- An EventBridge rule sends an `updateJourneyMonitors` message to SQS every hour at `:05` UTC. The
+  refresher Lambda consumes one message at a time (visibility timeout 240 s, up to three receives),
+  updates each journey's cached price and creates a `PRICE_ALERT` when the current fare is **at or
+  above** the user's limit. Hourly `updateJourneyMonitors` ticks drop on their final retry so
+  transient DB outages do not wedge the 14-day DLQ alarm (multi-hour outages alert via
+  `TPM-App-RefresherErrors` on UTC clock-hour windows), while queued `sendEmailNotification` and
+  daily `deleteUnconfirmedSignups` messages still route to the DLQ after three failed attempts.
+  Email is sent through SES only when the user has email notifications enabled.
 - A second EventBridge rule sends a daily `deleteUnconfirmedSignups` message. The refresher removes
   Cognito sign-ups that were never confirmed within the retention window.
 - Expired journeys are deleted during refresh; their price-alert notifications are deleted with them.
@@ -238,8 +242,10 @@ pacing remains the floor for the rate limit.
   Gateway integration limit and the need to pace DB calls carefully.
 - **Single DynamoDB table.** Users, journeys and notifications share `pk`/`sk`; access patterns are
   simple and the table stays in the free-tier-friendly on-demand mode.
-- **SQS between the schedule and the refresher.** The hourly message is small and durable; a failed
-  refresh can retry and land in the DLQ without affecting the API.
+- **SQS between the schedule and the refresher.** Messages are small and durable: transient
+  failures retry automatically without affecting the API, failed user notification emails land in
+  the 14-day DLQ, and superseded scheduled ticks drop on their final retry instead of leaving a
+  stale DLQ alarm.
 - **Pinned key list, not an immutable snapshot.** The silver build records the bronze key list
   before reading, so a concurrent poller append is not added to the run. A compactor delete of a
   listed batch can still race with the read; the 03:00 → 03:30 schedule normally leaves a 30-minute gap.

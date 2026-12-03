@@ -79,11 +79,14 @@ describe('ScraperStack', () => {
       AlarmName: 'TPM-Scraper-PollerThrottledByDb',
       Threshold: 0,
     });
-    template.hasResourceProperties('AWS::Logs::MetricFilter', {
-      MetricTransformations: Match.arrayWith([
-        Match.objectLike({ MetricName: 'PollerThrottled', MetricValue: '$.transport.blocks' }),
-      ]),
-    });
+    const throttledFilters = Object.values(template.findResources('AWS::Logs::MetricFilter')).filter(
+      (filter) => filter.Properties.MetricTransformations?.[0]?.MetricName === 'PollerThrottled'
+    );
+    expect(throttledFilters).toHaveLength(2);
+    for (const filter of throttledFilters) {
+      expect(filter.Properties.MetricTransformations[0].MetricValue).toBe('$.transport.breakerOpened');
+      expect(filter.Properties.MetricTransformations[0].DefaultValue).toBe(0);
+    }
   });
 
   test('Schedule table exposes the ByDue priority index', () => {

@@ -296,9 +296,11 @@ export class ScraperStack extends cdk.Stack {
       filterPattern: logs.FilterPattern.stringValue('$.message', '=', 'Poller finished'),
       metricNamespace: METRIC_NAMESPACE,
       metricName: 'PollerThrottled',
-      // `blocks` counts 452/OPS_BLOCKED and proxy-reported blocks, not every
-      // breaker open: a 429 rate limit must not page as a fingerprint block.
-      metricValue: '$.transport.blocks',
+      // `breakerOpened` counts unrecovered multi-region/profile blocks that
+      // actually stopped the batch; single-region blocks that failed over
+      // cleanly appear in `TransportRegionRotations` without paging.
+      metricValue: '$.transport.breakerOpened',
+      defaultValue: 0,
     });
     // One metric per scraped target (the transport counters are per DB call, and
     // there are two calls per target). Used by the dashboard and within the free
@@ -359,7 +361,7 @@ export class ScraperStack extends cdk.Stack {
       filterPattern: logs.FilterPattern.stringValue('$.message', '=', 'Poller failed'),
       metricNamespace: METRIC_NAMESPACE,
       metricName: 'PollerThrottled',
-      metricValue: '$.transport.blocks',
+      metricValue: '$.transport.breakerOpened',
       defaultValue: 0,
     });
 
@@ -439,7 +441,8 @@ export class ScraperStack extends cdk.Stack {
 
     const dbThrottling = new cloudwatch.Alarm(this, 'PollerThrottledByDb', {
       alarmName: 'TPM-Scraper-PollerThrottledByDb',
-      alarmDescription: 'The poller saw DB fingerprint blocks in two consecutive runs: the proxy egress is refused.',
+      alarmDescription:
+        'The poller DB circuit breaker opened in two consecutive runs: all proxy regions are being refused or throttled.',
       metric: throttled,
       threshold: 0,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,

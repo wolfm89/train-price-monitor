@@ -75,11 +75,13 @@ export class Backend extends Construct {
       visibilityTimeout: cdk.Duration.seconds(180),
     });
 
-    // The visibility timeout must be at least the consuming function's timeout,
-    // otherwise SQS re-delivers a message that is still being processed.
+    // The visibility timeout must exceed both the 120 s Lambda timeout and the
+    // 180 s DB circuit-breaker cooldown so a warm container retries after the
+    // breaker resets, while keeping all three retries inside one clock hour.
+    const queueMaxReceiveCount = 3;
     const queue = new sqs.Queue(this, 'TrainPriceMonitorQueue', {
-      visibilityTimeout: cdk.Duration.seconds(180),
-      deadLetterQueue: { queue: dlq, maxReceiveCount: 3 },
+      visibilityTimeout: cdk.Duration.seconds(240),
+      deadLetterQueue: { queue: dlq, maxReceiveCount: queueMaxReceiveCount },
     });
 
     // Create Lambda function
@@ -144,6 +146,8 @@ export class Backend extends Construct {
         ...commonEnvironment,
         DB_MIN_GAP_MS: '1500',
         DB_TOTAL_BUDGET_MS: '110000',
+        // Keep the worker's final-attempt drop rule aligned with the SQS redrive policy.
+        SQS_MAX_RECEIVE_COUNT: String(queueMaxReceiveCount),
         // For the daily deletion of unconfirmed sign-ups (deleteUnconfirmedSignups).
         COGNITO_USER_POOL_ID: userPool.userPoolId,
       },
@@ -174,9 +178,10 @@ export class Backend extends Construct {
     queue.grantSendMessages(lambdaFunction);
     queue.grantSendMessages(refresherFunction);
 
-    // Create EventBridge rule
+    // Fixed minute inside each UTC hour so all three SQS retries (:05, :09, :13)
+    // land inside one WallClockWindow period on TPM-App-RefresherErrors.
     const rule = new events.Rule(this, 'UpdateJourneysRule', {
-      schedule: events.Schedule.expression('rate(1 hour)'),
+      schedule: events.Schedule.cron({ minute: '5' }),
     });
 
     // Add SQS queue as a target for the EventBridge rule
@@ -428,6 +433,12 @@ export class Backend extends Construct {
       evaluationPeriods: 2,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    // Align 1-hour buckets to UTC clock hours so a single failing hourly run
+    // with 3 SQS retries (:05, :09, :13) cannot split across two sliding windows
+    // and false-alarm an hour later after recovery.
+    (refresherErrors.node.defaultChild as cloudwatch.CfnAlarm).evaluationWindow = {
+      wallClockWindow: {},
+    };
 
     const searchThrottled = new cloudwatch.Alarm(this, 'SearchThrottled', {
       alarmName: 'TPM-App-SearchThrottled',
@@ -439,13 +450,14 @@ export class Backend extends Construct {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
-    // A failed SQS refresh that exhausted its retries must not sit silently in
-    // the DLQ. The log-based RefresherErrors alarm only covers failures the
-    // handler caught.
+    // A failed SQS message (notification email, daily Cognito cleanup, or
+    // malformed message) that exhausted its retries must not sit silently in
+    // the DLQ. Hourly `updateJourneyMonitors` ticks drop on their final retry
+    // and surface persistent multi-hour outages via RefresherErrors instead.
     const refresherDlq = new cloudwatch.Alarm(this, 'RefresherDlq', {
       alarmName: 'TPM-App-RefresherDLQ',
       alarmDescription:
-        'The refresher DLQ has messages: a watchlist refresh failed after retries. Purge the queue after investigating; messages remain for 14 days.',
+        'The refresher DLQ has messages: a queued worker task (notification email or daily cleanup) failed after retries. Purge the queue after investigating; messages remain for 14 days.',
       metric: dlq.metricApproximateNumberOfMessagesVisible({
         period: cdk.Duration.minutes(5),
         statistic: 'Maximum',
