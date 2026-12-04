@@ -41,6 +41,11 @@ pacing are in `../scraper/AGENTS.md`; the measured limits and the throttling his
 **Circuit breaker.** After `DB_BREAKER_THRESHOLD` consecutive failed requests the environment stops
 calling DB for `DB_BREAKER_COOLDOWN_MS`; hammering a throttled IP only extends the ban. When every
 option is exhausted the transport throws `DbThrottledError` and the poller ends its batch.
+`breakerOpened` is the total count and drives `TPM-Scraper-PollerThrottledByDb`; `breakerMixed` is
+the subset that was not a fresh 403/452 from every proxy region (timeout, 5xx, 429, proxy-side
+breaker or cooling regions). Both still stop the batch; mixed opens still increment `breakerOpened`
+and page through it, and only the subset is log-only. Do not wire `breakerMixed` to the
+`PollerThrottled` metric or treat it as permission to continue.
 
 **Cross-region proxy.** `DB_PROXY_FUNCTIONS` is a comma-separated list of proxy Lambda ARNs, one per
 region (normally us-east-1 and eu-central-1); the legacy single `DB_PROXY_FUNCTION` is still read.

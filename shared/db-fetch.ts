@@ -132,7 +132,10 @@ export interface DbTransportStats {
   directThrottled: number;
   directFailed: number;
   retries: number;
+  /** Circuit-breaker opens of any cause; the value the poller alarm reads. */
   breakerOpened: number;
+  /** Subset of `breakerOpened` that was not a fresh all-region 403/452 refusal. */
+  breakerMixed: number;
   breakerSkips: number;
   /** Edge/WAF refusals (403/452) or proxy-reported DbThrottledError. */
   blocks: number;
@@ -155,6 +158,7 @@ const stats: DbTransportStats = {
   directFailed: 0,
   retries: 0,
   breakerOpened: 0,
+  breakerMixed: 0,
   breakerSkips: 0,
   blocks: 0,
   proxyBusy: 0,
@@ -227,16 +231,24 @@ function recordSuccess(): void {
   consecutiveFailures = 0;
 }
 
-function openBreaker(): void {
+type BreakerReason = 'confirmed' | 'mixed';
+
+/**
+ * A confirmed open needs a fresh 403/452 from every configured proxy region.
+ * Everything else (timeout, 5xx, 429, proxy-side breaker, cooling regions) still
+ * opens the breaker but is recorded as mixed for diagnostics.
+ */
+function openBreaker(reason: BreakerReason = 'mixed'): void {
   consecutiveFailures = 0;
   breakerOpenUntil = Date.now() + intFromEnv('DB_BREAKER_COOLDOWN_MS', 180_000);
   stats.breakerOpened++;
+  if (reason === 'mixed') stats.breakerMixed++;
 }
 
 function recordFailure(): void {
   consecutiveFailures++;
   if (consecutiveFailures >= Math.max(1, intFromEnv('DB_BREAKER_THRESHOLD', 3))) {
-    openBreaker();
+    openBreaker('mixed');
   }
 }
 
@@ -832,6 +844,9 @@ async function proxyFetch(
   let sawNonThrottleFailure = false;
   let sawBusy = false;
   let attempted = 0;
+  // Only fresh HTTP 403/452 responses prove that a region refused us. A proxy
+  // reported DbThrottledError, 429, timeout or 5xx must not count as a refusal.
+  const refusedThisRequest = new Set<string>();
 
   for (let round = 0; round < maxRounds && Date.now() < deadline; round++) {
     const available = availableProxyTargets(targets, scope);
@@ -865,6 +880,7 @@ async function proxyFetch(
           stats.directThrottled++;
           stats.blocks++;
           sawBlocked = true;
+          refusedThisRequest.add(target.arn);
           markProxyUnhealthy(target, scope);
         } else if (rateLimited) {
           // A 429 is a rate limit, not a regional block: keep the region
@@ -924,16 +940,19 @@ async function proxyFetch(
   const allRegionsUnhealthy = availableProxyTargets(targets, scope).length === 0;
 
   if (attempted === 0) {
-    // Every region is already cooling down for this endpoint: open the breaker
-    // so callers and PollerThrottled (breakerOpened) observe the unrecovered outage.
-    openBreaker();
+    // No region was attempted: all are cooling for this endpoint, or the budget
+    // expired before the first attempt. There is no fresh refusal evidence, so
+    // open the breaker but record it as mixed.
+    openBreaker('mixed');
     throw new DbThrottledError();
   }
 
   if (sawBlocked && allRegionsUnhealthy && !sawRateLimit && !sawBusy) {
-    // Every proxy region is now refused/unhealthy (all-blocked or mixed block + failure):
-    // open the breaker and stop the caller immediately.
-    openBreaker();
+    // Every proxy region is now refused/unhealthy. Only a fresh 403/452 from every
+    // configured region is a confirmed refusal; a timeout, 5xx or proxy-side breaker
+    // in the mix still stops the batch but is recorded as mixed for diagnostics.
+    const allRegionsRefused = refusedThisRequest.size === targets.length && !sawNonThrottleFailure;
+    openBreaker(allRegionsRefused ? 'confirmed' : 'mixed');
     throw new DbThrottledError();
   }
 
@@ -1098,6 +1117,29 @@ export async function fetch(url: string, init: FetchInit = {}): Promise<FetchCom
   const targets = proxyTargets();
   if (targets.length > 0) return proxyFetch(targets, url, init, deadline);
   return directFetch(url, init, deadline);
+}
+
+/**
+ * Test-only reset for the module state that survives between invocations in a
+ * warm Lambda. It covers breaker/health/pacing/stats state and requires that no
+ * request is in flight. Production code must not call this.
+ */
+export function resetDbTransportForTest(): void {
+  if (inFlight !== 0 || waiters.length > 0) {
+    throw new Error('resetDbTransportForTest requires no in-flight requests');
+  }
+  consecutiveFailures = 0;
+  breakerOpenUntil = 0;
+  runDeadline = 0;
+  nextStartAt = 0;
+  currentProfileName = null;
+  proxyHealth.clear();
+  blockedProfiles.clear();
+  for (const agent of agents.values()) agent.destroy();
+  agents.clear();
+  lambdaSdk = null;
+  lambdaClients.clear();
+  takeDbTransportStats();
 }
 
 export { FetchCompatibleRequest as Request };

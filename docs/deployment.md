@@ -114,7 +114,9 @@ disabled. CDK builds the analytics Docker image as part of the deployment. `npx 
 uses the same stacks and assets once they have been built; it keeps CDK's normal approval prompt.
 
 Use `mise run //infrastructure:deploy-scraper` or the other targeted tasks from
-[infrastructure/README.md](../infrastructure/README.md) when only one stack changed.
+[infrastructure/README.md](../infrastructure/README.md) when only one stack changed. A change in
+`shared/` is bundled into both the backend and scraper images, so use the full deploy (or rebuild
+both affected assets); `deploy-scraper` alone leaves the backend on the old bundle.
 
 CI runs the same `cdk diff` and `cdk deploy --all` on a push to `main` after every module job is
 green. Pull-request runs never deploy.
@@ -150,6 +152,9 @@ identity with `sts:GetCallerIdentity` and needs `cloudformation:DescribeStacks` 
 5. Check `tpm-silver-weekly` is `ENABLED` with `cron(30 3 ? * SUN *)` in `Etc/UTC`.
 6. Confirm `TrainPriceMonitorAlerts` is the SNS topic used by the forwarder and the analytics failure
    destination.
+7. Confirm `TPM-Scraper-PollerThrottledByDb` kept its name, has `Period=900`,
+   `EvaluationPeriods=3`, `DatapointsToAlarm=3`, and that a recent `Poller finished` line contains
+   `transport.breakerMixed`.
 
 For the analytics first run, see [analytics/README.md](../analytics/README.md). The schedule runs
 Sunday 03:30 UTC, after the 03:00 compactor.

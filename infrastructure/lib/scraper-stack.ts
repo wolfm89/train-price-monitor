@@ -296,9 +296,10 @@ export class ScraperStack extends cdk.Stack {
       filterPattern: logs.FilterPattern.stringValue('$.message', '=', 'Poller finished'),
       metricNamespace: METRIC_NAMESPACE,
       metricName: 'PollerThrottled',
-      // `breakerOpened` counts unrecovered multi-region/profile blocks that
-      // actually stopped the batch; single-region blocks that failed over
-      // cleanly appear in `TransportRegionRotations` without paging.
+      // `breakerOpened` counts every breaker open (confirmed or mixed);
+      // `breakerMixed` is the non-confirmed diagnostic subset and must never be
+      // wired to this metric. Single-region blocks that fail over cleanly appear
+      // in `TransportRegionRotations` without paging.
       metricValue: '$.transport.breakerOpened',
       defaultValue: 0,
     });
@@ -442,19 +443,20 @@ export class ScraperStack extends cdk.Stack {
     const dbThrottling = new cloudwatch.Alarm(this, 'PollerThrottledByDb', {
       alarmName: 'TPM-Scraper-PollerThrottledByDb',
       alarmDescription:
-        'The poller DB circuit breaker opened in two consecutive runs: all proxy regions are being refused or throttled.',
+        'The poller DB circuit breaker opened in three consecutive 15-minute periods: DB egress was exhausted and the batch stopped early.',
       metric: throttled,
       threshold: 0,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-      evaluationPeriods: 2,
-      datapointsToAlarm: 2,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       actionsEnabled,
     });
 
     const noPrices = new cloudwatch.Alarm(this, 'PollerNoPrices', {
       alarmName: 'TPM-Scraper-PollerNoPrices',
-      alarmDescription: 'No target has returned prices for 45 minutes: DB is refusing every request.',
+      alarmDescription:
+        'Priced targets stayed at zero for three consecutive 15-minute periods: DB returned no fares or refused requests.',
       metric: pricedTargets,
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,

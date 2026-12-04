@@ -88,7 +88,7 @@ describe('Dashboards', () => {
       'Latency — poller, hydrator and compactor duration',
       'Traffic — scrapes per run',
       'Errors — failed target scrapes',
-      'Saturation — DB breaker opens',
+      'Saturation — DB breaker opens (all causes)',
       'Data — price rows per run',
       'Storage — bucket size (daily)',
       'Storage — objects (daily)',
@@ -97,6 +97,9 @@ describe('Dashboards', () => {
     ]) {
       expect(scraper).toContain(title);
     }
+
+    expect(scraper).toContain('breaker opens (all causes)');
+    expect(scraper).toContain('breakerMixed');
 
     // The gauge's warn band must sit above the projected maximum run time
     // (188-210 s at batch 20 and 3.5 s spacing) and just below the abort.
