@@ -80,12 +80,15 @@ then.
 1. Check the poller transport counters (`directThrottled`, `directFailed`, `blocks`,
    `breakerOpened`, `breakerMixed`, `regionRotations`, `profileRotations`) and the `DbProxyStack`
    log group in both regions. `blocks` counts 403/452 edge refusals and proxy-reported throttles; a
-   429 is a rate limit and is retried with backoff.
+   429 is a rate limit and is retried with backoff. The proxy writes one `DB proxy request completed`
+   line per invocation with status, duration, resolved budgets, profile, rotation count and timeout
+   state; use it to separate refusals from slow/timeout responses. `timedOut` covers the direct
+   timeout/budget error; a breaker-converted timeout shows `errorType=DbThrottledError` instead.
 2. Read `breakerMixed` before changing fingerprints. For a run with `breakerOpened>0`,
    `breakerMixed=0` means every region returned a fresh 403/452: check both proxy logs and the
    current `tlsProfile`. `breakerMixed>0` means at least one cause was a timeout, 5xx, 429,
-   proxy-side breaker or cooling region: check proxy `REPORT` duration and Lambda concurrency first;
-   do not assume the TLS profiles are refused.
+   proxy-side breaker or cooling region: check `durationMs` on `DB proxy request completed` and
+   Lambda concurrency first; do not assume the TLS profiles are refused.
 3. When the breaker opens (all regions refused, cooling, or repeated mixed failures), the poller
    ends the batch; untouched targets are retried by the next run. Do not raise
    `SCRAPER_BATCH_SIZE`. Single-region blocks that fail over cleanly show up in
@@ -102,6 +105,25 @@ then.
 6. On 2026-11-25 a proxied 25-target batch took 255.7 s against the then-current 250 s guard. The
    poller now uses 20 targets, 3.5 s spacing and the 240 s guard. If the DB breaker opens
    repeatedly, reduce calls/day rather than the gap.
+
+Proxy telemetry query:
+
+```sql
+fields @timestamp, status, durationMs, requestTimeoutMs, totalBudgetMs, usedProfile, rotationCount,
+       timedOut, errorType, endpointPath
+| filter message = "DB proxy request completed"
+| sort @timestamp desc
+| limit 20
+```
+
+For the 2xx-only latency tail used by the timeout-budget gates:
+
+```sql
+fields @timestamp, durationMs, endpointPath, usedProfile
+| filter message = "DB proxy request completed" and status >= 200 and status < 300
+| stats count() as requests, pct(durationMs, 99) as p99, pct(durationMs, 99.9) as p99_9,
+        max(durationMs) as max by bin(1h)
+```
 
 ### Poller not running / no prices
 

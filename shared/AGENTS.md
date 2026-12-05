@@ -52,6 +52,9 @@ region (normally us-east-1 and eu-central-1); the legacy single `DB_PROXY_FUNCTI
 The handler lives in `../infrastructure/lambda/db-proxy` and uses the same direct path. The caller
 tries the healthiest region first, fails over on a refusal, retries a 429 with backoff, and skips a
 refused region for `DB_REGION_COOLDOWN_MS` (2 min). `DB_PROXY_REGION` is only the hint for a single unparsable ARN.
+The proxy handler treats its stack budgets as ceilings and applies the caller's remaining budget;
+the per-attempt timeout never exceeds the total, and the full 13-profile walk is intentional. Do not
+add a rotation cap that can stop before a late working fingerprint.
 
 **Dynamic fingerprints.** DB matches the TLS ClientHello and changes which order it accepts without
 notice: `tls12` was refused on 2026-11-27, and all six `X25519:P-256:P-384` profiles were refused

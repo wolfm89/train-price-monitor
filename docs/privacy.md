@@ -16,16 +16,17 @@
 | S3 `scraper` bucket                       | scraped fare observations (`prices/`, the bronze record), the derived silver dataset (`silver/`, newest two builds) and one small weekly quality report per build (`silver/quality/`, kept indefinitely); station names, prices, counts, timestamps, no user data; SSE-S3, not versioned; incomplete multipart uploads under `silver/` abort after 1 day |
 | SES (sandbox only)                        | the user's address as a recipient identity; the account-level suppression list holds addresses that bounced or complained                                                                                                                                                                                                                                |
 | SQS                                       | user id and notification id in the email job                                                                                                                                                                                                                                                                                                             |
-| CloudWatch, CloudTrail                    | pseudonymous ids, counts and redacted error messages; CloudTrail's event history records sign-up/sign-in calls, including the caller's IP address                                                                                                                                                                                                        |
+| CloudWatch, CloudTrail                    | pseudonymous ids, counts, redacted error messages and DB proxy path/status/duration telemetry; CloudTrail's event history records sign-up/sign-in calls, including the caller's IP address                                                                                                                                                               |
 | Browser                                   | landing page `theme`, blog `pref-theme`, app `CognitoIdentityServiceProvider.*` (60 min tokens, 30-day refresh token). No cookies anywhere                                                                                                                                                                                                               |
 
 ## DB pricing requests
 
 The backend and poller reach DB through small Lambda proxies in `CDK_DB_PROXY_REGIONS` (default
 `us-east-1` and `eu-central-1`; the transport fails over between them). The payload is station IDs,
-travel date and class; it carries no user id, email, name, token or cookie. The proxies do not log
-the URL or the body; they return status, content type, the serving TLS fingerprint and a gzipped
-body to the caller only.
+travel date and class; it carries no user id, email, name, token or cookie. The proxies log one
+telemetry line per forwarded request with the URL path only (no query string, headers or body),
+HTTP status, duration, resolved budgets, TLS profile, rotation count, timeout state and error type.
+They return status, content type, the serving TLS fingerprint and a gzipped body to the caller only.
 
 ## Outbound bookings
 
