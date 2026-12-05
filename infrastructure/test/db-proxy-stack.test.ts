@@ -3,11 +3,15 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { DB_TLS_PROFILES } from '../lib/config';
 import { DbProxyStack } from '../lib/db-proxy-stack';
 
-test('DbProxyStack creates the us-east-1 Navigator proxy', () => {
-  const stack = new DbProxyStack(new cdk.App(), 'TestDbProxyStack', {
-    env: { account: '111111111111', region: 'us-east-1' },
+function templateFor(region: string): Template {
+  const stack = new DbProxyStack(new cdk.App(), `TestDbProxyStack${region.replace(/-/g, '')}`, {
+    env: { account: '111111111111', region },
   });
-  const template = Template.fromStack(stack);
+  return Template.fromStack(stack);
+}
+
+test.each(['us-east-1', 'eu-central-1'])('DbProxyStack creates the %s Navigator proxy', (region) => {
+  const template = templateFor(region);
 
   template.hasResourceProperties('AWS::Lambda::Function', {
     FunctionName: 'TrainPriceMonitor-DbProxy',
@@ -18,7 +22,7 @@ test('DbProxyStack creates the us-east-1 Navigator proxy', () => {
       Variables: Match.objectLike({
         DB_TLS_PROFILES,
         DB_MAX_ATTEMPTS: '1',
-        DB_TOTAL_BUDGET_MS: '18000',
+        DB_TOTAL_BUDGET_MS: '15000',
         DB_REQUEST_TIMEOUT_MS: '15000',
       }),
     },
@@ -29,4 +33,9 @@ test('DbProxyStack creates the us-east-1 Navigator proxy', () => {
   const variables = functions[0]?.Properties.Environment.Variables ?? {};
   expect(variables.DB_TLS_PROFILES).toBe(DB_TLS_PROFILES);
   expect(variables.DB_TLS_PROFILE).toBeUndefined();
+
+  // The proxy adds no alarm or metric; the free-tier counters stay reserved for
+  // the app and scraper alarms.
+  expect(Object.keys(template.findResources('AWS::CloudWatch::Alarm'))).toHaveLength(0);
+  expect(Object.keys(template.findResources('AWS::Logs::MetricFilter'))).toHaveLength(0);
 });

@@ -32,8 +32,9 @@ export class DbProxyStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.X86_64,
       memorySize: 128,
-      // Keep the proxy shorter than the API's 29 s cap. The caller aborts the
-      // invoke at DB_REQUEST_TIMEOUT_MS; the handler caps the inner request at 15 s.
+      // Keep the proxy shorter than the API's 29 s cap. The caller bounds the
+      // invoke; the handler applies min(stack ceiling, caller remaining) and keeps
+      // the per-attempt timeout at or below the total. 20 s is the hard wall.
       timeout: cdk.Duration.seconds(20),
       // Worst case is six in flight (API 2 + refresher 2 + poller 2), so the
       // reservation covers exactly that; more would exceed the measured safe
@@ -46,7 +47,7 @@ export class DbProxyStack extends cdk.Stack {
         // the fallback order when there is no hint or the hint is refused.
         DB_TLS_PROFILES,
         DB_MAX_ATTEMPTS: '1',
-        DB_TOTAL_BUDGET_MS: '18000',
+        DB_TOTAL_BUDGET_MS: '15000',
         DB_REQUEST_TIMEOUT_MS: '15000',
         DB_MIN_GAP_MS: '0',
         DB_MAX_IN_FLIGHT: '1',

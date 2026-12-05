@@ -226,9 +226,13 @@ On 2026-11-25 the Navigator API also began refusing eu-central-1 Lambda egress. 
 `DbProxyStack` once per region (`CDK_DB_PROXY_REGIONS`, default `us-east-1,eu-central-1`); the
 poller and backend invoke them with `lambda:InvokeFunction` through `DB_PROXY_FUNCTIONS`. The caller
 tries the healthiest region first, fails over on a refusal, retries a `429` with backoff and
-skips a refused region for two minutes. Each proxy is bounded at 20 s (below the API's 29 s cap), the caller aborts
-the invoke at `DB_REQUEST_TIMEOUT_MS`, and the response body is gzipped to keep cross-region traffic
-small. This is a different AWS egress, not a vendor proxy: no VPC, NAT, alarm or fixed cost.
+skips a refused region for two minutes. Each proxy is bounded at 20 s (below the API's 29 s cap).
+The handler treats its stack budgets as ceilings, applies the caller's remaining budget, keeps the
+per-attempt timeout at or below the total, and hard-caps both at 16 s; the deployed proxy is 15 s
+for both. It logs one path-only JSON line per invocation with status, duration, resolved budgets,
+profile, rotation count and timeout state; the response body is gzipped to keep cross-region traffic
+small. This is a different AWS egress, not a vendor proxy: no VPC, NAT, alarm
+or fixed cost.
 
 On 2026-11-27 the Navigator API refused the pinned `tls12` ClientHello with `452 OPS_BLOCKED` in
 every tested region while `chrome` and `legacy` still returned 200 from the same IP, and the

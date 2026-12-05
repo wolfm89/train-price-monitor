@@ -36,7 +36,7 @@
  *  DB_MAX_IN_FLIGHT               concurrent requests (default 2)
  *  DB_MAX_ATTEMPTS                rounds over the proxy regions per request (default 2)
  *  DB_RETRY_BACKOFF_MS            pause before the next round, multiplied by the round (default 3000)
- *  DB_REQUEST_TIMEOUT_MS          per-attempt timeout; in proxy mode bounds the Lambda invoke (default 20000)
+ *  DB_REQUEST_TIMEOUT_MS          per-attempt timeout; in proxy mode bounds the Lambda invoke and reserves 1 s (default 20000)
  *  DB_TOTAL_BUDGET_MS             wall-clock budget for one request (default 24000)
  *  DB_BREAKER_THRESHOLD           consecutive failed requests that open the breaker (default 3)
  *  DB_BREAKER_COOLDOWN_MS         how long the breaker stays open (default 180000)
@@ -45,9 +45,13 @@
  *  DB_TLS_PROFILE                 legacy alias: put this profile first
  *  DB_PROFILE_BLOCK_COOLDOWN_MS   how long a refused profile is skipped (default 900000)
  *  DB_PROFILE_THROTTLE_ROTATIONS  extra profiles tried after a 429 (default 2)
+ *  DB_PROFILE_ROTATION_GAP_MS     pause between profile attempts after a refusal (default 250)
  *  DB_PROXY_FUNCTIONS             comma-separated proxy Lambda ARNs, one per region (preferred)
  *  DB_PROXY_FUNCTION              single proxy Lambda ARN (legacy alias)
  *  DB_PROXY_REGION                region of a single ARN when it cannot be parsed (default us-east-1)
+ *
+ * In proxy mode the handler combines its stack ceilings with the caller's
+ * remaining budget; the per-attempt timeout never exceeds the total budget.
  */
 import https from 'node:https';
 import zlib from 'node:zlib';

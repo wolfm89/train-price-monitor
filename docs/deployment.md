@@ -116,7 +116,8 @@ uses the same stacks and assets once they have been built; it keeps CDK's normal
 Use `mise run //infrastructure:deploy-scraper` or the other targeted tasks from
 [infrastructure/README.md](../infrastructure/README.md) when only one stack changed. A change in
 `shared/` is bundled into both the backend and scraper images, so use the full deploy (or rebuild
-both affected assets); `deploy-scraper` alone leaves the backend on the old bundle.
+both affected assets); `deploy-scraper` alone leaves the backend on the old bundle. For a
+`DbProxyStack` change, canary us-east-1 first, watch one poller run, then deploy eu-central-1.
 
 CI runs the same `cdk diff` and `cdk deploy --all` on a push to `main` after every module job is
 green. Pull-request runs never deploy.
@@ -155,6 +156,9 @@ identity with `sts:GetCallerIdentity` and needs `cloudformation:DescribeStacks` 
 7. Confirm `TPM-Scraper-PollerThrottledByDb` kept its name, has `Period=900`,
    `EvaluationPeriods=3`, `DatapointsToAlarm=3`, and that a recent `Poller finished` line contains
    `transport.breakerMixed`.
+8. After a `DbProxyStack` change, confirm both regional functions have the new code hash and
+   `DB_REQUEST_TIMEOUT_MS=15000` / `DB_TOTAL_BUDGET_MS=15000`; the first `DB proxy request completed`
+   line reports matching `requestTimeoutMs`/`totalBudgetMs` and a non-null path.
 
 For the analytics first run, see [analytics/README.md](../analytics/README.md). The schedule runs
 Sunday 03:30 UTC, after the 03:00 compactor.
@@ -170,6 +174,8 @@ Sunday 03:30 UTC, after the 03:00 compactor.
   `DbProxyStack`s orphaned and the callers on the blocked direct path; the only safe rollback is to
   a proxy-aware commit (or restore the proxy env/IAM manually). Keep or delete the orphaned stacks
   explicitly (see the `CDK_DB_PROXY_REGIONS` note above).
+- **Roll back a proxy budget/telemetry change:** deploy the previous `DbProxyStack` in both regions;
+  no caller or data migration is needed.
 - **Roll back a silver build:** move `silver/_latest.json` to an older manifest. Builds are kept for
   at least a day and the newest two are retained.
 - **Roll back the silver Lambda across a manifest bump:** a previous reader ignores a newer
