@@ -48,7 +48,7 @@ export class DbProxyStack extends cdk.Stack {
         DB_TLS_PROFILES,
         DB_MAX_ATTEMPTS: '1',
         DB_TOTAL_BUDGET_MS: '15000',
-        DB_REQUEST_TIMEOUT_MS: '15000',
+        DB_REQUEST_TIMEOUT_MS: '12000',
         DB_MIN_GAP_MS: '0',
         DB_MAX_IN_FLIGHT: '1',
       },

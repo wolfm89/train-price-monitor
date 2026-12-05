@@ -42,7 +42,8 @@ Navigator API and reports the TLS fingerprint that served the request. It adds n
 metric. It is capped at 20 s and 6 reserved concurrent executions, and gzips the response when the
 caller advertises gzip. The handler treats the stack budgets as ceilings, applies the caller's
 remaining budget, keeps the per-attempt timeout at or below the total, hard-caps both at 16 s, and
-logs one path-only telemetry line per invocation. The deployed proxy is 15 s for both ceilings.
+logs one path-only telemetry line per invocation. The deployed proxy is 12 s per attempt and 15 s
+total.
 Keep the poller at
 20 targets / 384 MB: projected Lambda usage is ~258-341k GB-s/month (64-85% of the 400k free tier),
 and the existing budget forecast was $0.924 before the fix. Cross-region response data is the only

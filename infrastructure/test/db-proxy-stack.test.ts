@@ -23,7 +23,7 @@ test.each(['us-east-1', 'eu-central-1'])('DbProxyStack creates the %s Navigator 
         DB_TLS_PROFILES,
         DB_MAX_ATTEMPTS: '1',
         DB_TOTAL_BUDGET_MS: '15000',
-        DB_REQUEST_TIMEOUT_MS: '15000',
+        DB_REQUEST_TIMEOUT_MS: '12000',
       }),
     },
   });

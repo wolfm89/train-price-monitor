@@ -157,7 +157,7 @@ identity with `sts:GetCallerIdentity` and needs `cloudformation:DescribeStacks` 
    `EvaluationPeriods=3`, `DatapointsToAlarm=3`, and that a recent `Poller finished` line contains
    `transport.breakerMixed`.
 8. After a `DbProxyStack` change, confirm both regional functions have the new code hash and
-   `DB_REQUEST_TIMEOUT_MS=15000` / `DB_TOTAL_BUDGET_MS=15000`; the first `DB proxy request completed`
+   `DB_REQUEST_TIMEOUT_MS=12000` / `DB_TOTAL_BUDGET_MS=15000`; the first `DB proxy request completed`
    line reports matching `requestTimeoutMs`/`totalBudgetMs` and a non-null path.
 
 For the analytics first run, see [analytics/README.md](../analytics/README.md). The schedule runs
