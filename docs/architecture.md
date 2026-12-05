@@ -238,6 +238,12 @@ profiles with varied cipher orders and ECDH curve groups still passed. The trans
 maintains 13 diverse profiles across curves, cipher orders and TLS versions, records the winner per
 region, and keeps the poller's 3.5 s pacing as the floor for the rate limit.
 
+The breaker keeps two diagnostic counters (2026-12-04). `breakerOpened` is the total and drives
+`TPM-Scraper-PollerThrottledByDb`; `breakerMixed` is the subset that was not a fresh 403/452 from
+every proxy region (timeout, 5xx, 429, proxy-side breaker or cooling region). Both outcomes still
+open the breaker and end the batch; the split exists so the runbook can tell fingerprint refusals
+from transport/load failures without spending an eleventh metric.
+
 ## Design decisions
 
 - **Serverless, no VPC.** Every workload is Lambda, API Gateway, DynamoDB, S3, SQS, SES or

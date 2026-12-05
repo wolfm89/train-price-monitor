@@ -132,7 +132,7 @@ export function scraperWidgets(props: ScraperDashboardProps): cloudwatch.IWidget
   const throttledFilled = new cloudwatch.MathExpression({
     expression: 'FILL(throttledCount, 0)',
     usingMetrics: { throttledCount: throttled },
-    label: 'breaker opens',
+    label: 'breaker opens (all causes)',
     period: cdk.Duration.minutes(15),
   });
   const abortedFilled = new cloudwatch.MathExpression({
@@ -276,7 +276,7 @@ export function scraperWidgets(props: ScraperDashboardProps): cloudwatch.IWidget
     ],
     [
       new cloudwatch.GraphWidget({
-        title: 'Saturation — DB breaker opens, batch aborts and backlog',
+        title: 'Saturation — DB breaker opens (all causes), batch aborts and backlog',
         left: [throttledFilled, abortedFilled],
         right: [backlog],
         leftYAxis: { min: 0, label: 'breaker opens / aborts' },
@@ -358,6 +358,11 @@ export function scraperWidgets(props: ScraperDashboardProps): cloudwatch.IWidget
         'sort @timestamp desc',
         'limit 10',
       ]),
+    ],
+    [
+      header(
+        '`PollerThrottled` is the total breaker-open count; mixed opens (timeouts, 5xx, 429, proxy-side breaker, cooling) count in it. `breakerMixed` is logged on `Poller finished` and is not a metric.'
+      ),
     ],
   ];
 }

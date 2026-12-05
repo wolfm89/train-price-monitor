@@ -17,18 +17,18 @@ an HTTPS subscription that answers `SubscriptionConfirmation`.
 
 ## Alarms
 
-| Alarm                             | What it means                                                                             |
-| --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `TPM-Scraper-PollerNotRunning`    | No poller invocation for 45 minutes; missing data is treated as breaching.                |
-| `TPM-Scraper-PollerErrors`        | The poller Lambda is failing.                                                             |
-| `TPM-Scraper-PollerThrottledByDb` | The poller DB circuit breaker opened in two consecutive runs (all proxy regions refused). |
-| `TPM-Scraper-PollerNoPrices`      | No target has returned prices for 45 minutes.                                             |
-| `TPM-Scraper-PollerBatchAborted`  | A run hit the 240 s abort; the log line, not a raw duration threshold.                    |
-| `TPM-Scraper-HydratorErrors`      | The nightly hydrator failed: no new scrape targets are being seeded.                      |
-| `TPM-App-SearchErrors`            | GraphQL search errors in the API.                                                         |
-| `TPM-App-RefresherErrors`         | The hourly/daily SQS worker failed in two consecutive hourly periods.                     |
-| `TPM-App-SearchThrottled`         | The GraphQL Lambda is being throttled (account concurrency limit reached).                |
-| `TPM-App-RefresherDLQ`            | A queued worker task (e.g. notification email) reached the DLQ. Investigate, then purge.  |
+| Alarm                             | What it means                                                                                                                     |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `TPM-Scraper-PollerNotRunning`    | No poller invocation for 45 minutes; missing data is treated as breaching.                                                        |
+| `TPM-Scraper-PollerErrors`        | The poller Lambda is failing.                                                                                                     |
+| `TPM-Scraper-PollerThrottledByDb` | The poller DB circuit breaker opened in three consecutive 15-minute periods; DB egress was exhausted and batches stopped early.   |
+| `TPM-Scraper-PollerNoPrices`      | No target logged prices for 45 minutes; a batch that aborts before its first priced target emits no datapoint and can stay green. |
+| `TPM-Scraper-PollerBatchAborted`  | A run hit the 240 s abort; the log line, not a raw duration threshold.                                                            |
+| `TPM-Scraper-HydratorErrors`      | The nightly hydrator failed: no new scrape targets are being seeded.                                                              |
+| `TPM-App-SearchErrors`            | GraphQL search errors in the API.                                                                                                 |
+| `TPM-App-RefresherErrors`         | The hourly/daily SQS worker failed in two consecutive hourly periods.                                                             |
+| `TPM-App-SearchThrottled`         | The GraphQL Lambda is being throttled (account concurrency limit reached).                                                        |
+| `TPM-App-RefresherDLQ`            | A queued worker task (e.g. notification email) reached the DLQ. Investigate, then purge.                                          |
 
 Ten alarms: the hydrator-errors alarm covers the nightly seed. Region failovers are shown on the
 `TrainPriceMonitor-App` dashboard (`TransportRegionRotations`, combining API, refresher and poller
@@ -42,7 +42,9 @@ alarm metrics.
 
 - `TrainPriceMonitor-Scraper`: run duration vs the 240 s abort, scrapes per run, failed target
   scrapes, pipeline errors, DB breaker opens, price rows written, S3 storage and the last failed
-  scrapes.
+  scrapes. The breaker graph is the total (`breakerOpened`); mixed opens count in that total and
+  can page, while the non-confirmed subset (`breakerMixed`) is log-only because the project has no
+  eleventh metric.
 - `TrainPriceMonitor-App`: API p50/p90/p99 and integration latency, requests, GraphQL errors, 4xx/5xx,
   refresher duration and errors, Lambda throttles, DLQ depth/age, `TransportRegionRotations` (API,
   refresher and poller combined), SES sends/deliveries/bounces/complaints and a diagnostics table
@@ -75,16 +77,21 @@ then.
 
 ### DB throttling or `403 OPS_BLOCKED`
 
-1. Check the poller transport counters (`directThrottled`, `blocks`, `breakerOpened`,
-   `regionRotations`, `profileRotations`) and the `DbProxyStack` log group in both regions. `blocks`
-   counts 403/452 edge refusals; a 429 is a rate limit and is retried with backoff.
-2. The backend reaches the Navigator API through the proxied regions; the transport tries the
-   healthiest region and the configured fingerprint order.
-3. When all proxy regions are blocked (circuit breaker opens), the poller ends the batch; untouched
-   targets are retried by the next run. Do not raise `SCRAPER_BATCH_SIZE`. Single-region blocks that
-   fail over cleanly show up in `TransportRegionRotations` on `TrainPriceMonitor-App`;
-   `TPM-Scraper-PollerThrottledByDb` fires only when `breakerOpened` is non-zero in two consecutive
-   runs (all proxy regions refused or throttled).
+1. Check the poller transport counters (`directThrottled`, `directFailed`, `blocks`,
+   `breakerOpened`, `breakerMixed`, `regionRotations`, `profileRotations`) and the `DbProxyStack`
+   log group in both regions. `blocks` counts 403/452 edge refusals and proxy-reported throttles; a
+   429 is a rate limit and is retried with backoff.
+2. Read `breakerMixed` before changing fingerprints. For a run with `breakerOpened>0`,
+   `breakerMixed=0` means every region returned a fresh 403/452: check both proxy logs and the
+   current `tlsProfile`. `breakerMixed>0` means at least one cause was a timeout, 5xx, 429,
+   proxy-side breaker or cooling region: check proxy `REPORT` duration and Lambda concurrency first;
+   do not assume the TLS profiles are refused.
+3. When the breaker opens (all regions refused, cooling, or repeated mixed failures), the poller
+   ends the batch; untouched targets are retried by the next run. Do not raise
+   `SCRAPER_BATCH_SIZE`. Single-region blocks that fail over cleanly show up in
+   `TransportRegionRotations` on `TrainPriceMonitor-App`; `TPM-Scraper-PollerThrottledByDb` fires
+   only when `breakerOpened` is non-zero in three consecutive 15-minute periods, so the page can lag
+   the first failure by up to about 45 minutes.
 4. DB can refuse a fingerprint that worked earlier: on 2026-11-27 `tls12` returned `452 OPS_BLOCKED`
    while `chrome` and `legacy` returned 200 from the same IP. The `tlsProfile` field in the poller's
    transport counters shows the current winner. If every fingerprint is refused, update
@@ -104,6 +111,11 @@ then.
 3. Check the schedule table backlog: healthy runs drain 20 targets every 15 minutes; the `ByDue`
    index serves NEAR first.
 4. If the backlog is deep, do not raise the batch size blindly; DB pacing is the constraint.
+5. `TPM-Scraper-PollerNoPrices` only sees `Prices produced` lines. A batch that stops before its
+   first target is priced emits none, so the alarm has no datapoint; a batch that stops later can
+   still log prices for earlier targets. Do not use it as an aborted-batch backstop: use
+   `breakerOpened`/`breakerMixed` and the failed-target graph, and confirm whether any
+   `Prices produced` lines exist.
 
 ### SearchThrottled
 

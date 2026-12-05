@@ -48,7 +48,12 @@ human-only AWS deploy (it builds the bundles first); the Floci deploy below is a
 - Raise `SCRAPER_BATCH_SIZE` only while the `transport` counters in the "Poller finished" log show
   zero `blocks` and no batch aborts. Single-region blocks that fail over cleanly are visible in
   `TransportRegionRotations` (on `TrainPriceMonitor-App`); `TPM-Scraper-PollerThrottledByDb` fires
-  when `breakerOpened` is non-zero in two consecutive runs (all proxy regions refused or throttled).
+  when `breakerOpened` is non-zero in three consecutive 15-minute periods, so the page can lag the
+  first failure by up to about 45 minutes. `breakerMixed` is the non-confirmed subset
+  (timeout/5xx/429/proxy breaker/cooling); mixed opens still increment `breakerOpened` and page
+  through it, and only the subset is diagnostic. Do not wire `breakerMixed` to the alarm.
+- `TPM-Scraper-PollerNoPrices` only sees `Prices produced`; a batch that stops before its first
+  priced target emits none, so it is not an aborted-batch backstop.
 - The poller uses the same regional DB proxies and fingerprint rotation as the backend. On
   `DbThrottledError` it ends the batch and leaves the rest for the next run.
 - Do not raise concurrency or reduce the gap to make a deadline; it gets the IP a longer ban.

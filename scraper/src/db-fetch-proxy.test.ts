@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
   DEFAULT_PROFILE_ORDER,
+  DbProxyBusyError,
   DbThrottledError,
   TLS_PROFILE_NAMES,
   decodeProxyBody,
@@ -11,6 +12,7 @@ import {
   isProxyThrottleError,
   isThrottled,
   proxyInvokeTimeout,
+  resetDbTransportForTest,
   setDbTransportDeadline,
   setLambdaSdkForTest,
   takeDbTransportStats,
@@ -70,9 +72,12 @@ test('all default TLS profile names match TLS_PROFILES 1:1, are unique, and matc
 const PROXY_US = 'arn:aws:lambda:us-east-1:111111111111:function:proxy-us';
 const PROXY_EU = 'arn:aws:lambda:eu-central-1:111111111111:function:proxy-eu';
 
+type MockProxyResult =
+  { status: number; body: string; usedProfile?: string } | { functionError: string; errorMessage: string };
+
 async function withMockProxy(
   envOverrides: Record<string, string>,
-  handler: (arn: string) => Promise<{ status: number; body: string; usedProfile?: string }> | Promise<never>,
+  handler: (arn: string) => Promise<MockProxyResult> | Promise<never>,
   run: () => Promise<void>
 ): Promise<void> {
   const savedEnv = new Map<string, string | undefined>();
@@ -93,8 +98,14 @@ async function withMockProxy(
     constructor(readonly input: { FunctionName: string; Payload: Buffer }) {}
   }
   class FakeLambdaClient {
-    async send(command: FakeInvokeCommand): Promise<{ Payload: Buffer }> {
+    async send(command: FakeInvokeCommand): Promise<{ Payload: Buffer; FunctionError?: string }> {
       const res = await handler(command.input.FunctionName);
+      if ('functionError' in res) {
+        return {
+          FunctionError: res.functionError,
+          Payload: Buffer.from(JSON.stringify({ errorMessage: res.errorMessage })),
+        };
+      }
       return {
         Payload: Buffer.from(
           JSON.stringify({
@@ -108,13 +119,13 @@ async function withMockProxy(
       };
     }
   }
+  resetDbTransportForTest();
   setLambdaSdkForTest({
     LambdaClient: FakeLambdaClient,
     InvokeCommand: FakeInvokeCommand,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } as any);
 
-  takeDbTransportStats();
   try {
     await run();
   } finally {
@@ -124,9 +135,7 @@ async function withMockProxy(
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    // Wait out the 1 ms breaker cooldown so subsequent tests start fresh.
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    takeDbTransportStats();
+    resetDbTransportForTest();
   }
 }
 
@@ -148,6 +157,7 @@ test('proxyFetch fails over to the second region on plain 403 without opening th
       assert.equal(stats.blocks, 1);
       assert.equal(stats.regionRotations, 1);
       assert.equal(stats.breakerOpened, 0);
+      assert.equal(stats.breakerMixed, 0);
     }
   );
 });
@@ -169,6 +179,7 @@ test('proxyFetch opens breaker on two-region plain 403 without wasted inter-roun
       const stats = takeDbTransportStats();
       assert.equal(stats.blocks, 2);
       assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 0);
     }
   );
 });
@@ -186,6 +197,7 @@ test('proxyFetch opens breaker on mixed block + network failure across all regio
       assert.equal(stats.blocks, 1);
       assert.equal(stats.directFailed, 1);
       assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
     }
   );
 });
@@ -207,6 +219,276 @@ test('proxyFetch does not open breaker when deadline expires after only region 1
       const stats = takeDbTransportStats();
       assert.equal(stats.blocks, 1);
       assert.equal(stats.breakerOpened, 0);
+      assert.equal(stats.breakerMixed, 0);
+    }
+  );
+});
+
+test('proxyFetch treats 403 plus 452 from both regions as a confirmed breaker open', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1' },
+    async (arn) => (arn === PROXY_US ? { status: 403, body: 'Access Denied' } : { status: 452, body: 'OPS_BLOCKED' }),
+    async () => {
+      await assert.rejects(() => dbFetch('https://app.services-bahn.de/mob/test-403-452', {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 2);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 0);
+    }
+  );
+});
+
+test('proxyFetch records both-region timeouts as a mixed breaker open', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_THRESHOLD: '1' },
+    async () => {
+      throw new Error('socket hang up');
+    },
+    async () => {
+      await assert.rejects(() => dbFetch('https://app.services-bahn.de/mob/test-both-timeout', {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 0);
+      assert.equal(stats.directFailed, 2);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch returns a 429 without opening the breaker when the other region refused', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1' },
+    async (arn) => (arn === PROXY_US ? { status: 403, body: 'Access Denied' } : { status: 429, body: 'slow down' }),
+    async () => {
+      const response = await dbFetch('https://app.services-bahn.de/mob/test-403-429', {});
+      assert.equal(response.status, 429);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 1);
+      assert.equal(stats.breakerOpened, 0);
+      assert.equal(stats.breakerMixed, 0);
+    }
+  );
+});
+
+test('proxyFetch classifies a threshold open after 403 plus 429 as mixed', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_THRESHOLD: '1' },
+    async (arn) => (arn === PROXY_US ? { status: 403, body: 'Access Denied' } : { status: 429, body: 'slow down' }),
+    async () => {
+      await assert.rejects(
+        () => dbFetch('https://app.services-bahn.de/mob/test-403-429-threshold', {}),
+        DbThrottledError
+      );
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 1);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch opens mixed when 403 plus 429 accumulate to the default threshold', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_REGION_COOLDOWN_MS: '60000' },
+    async (arn) => (arn === PROXY_US ? { status: 403, body: 'Access Denied' } : { status: 429, body: 'slow down' }),
+    async () => {
+      const url = 'https://app.services-bahn.de/mob/test-403-429-accumulate';
+      const first = await dbFetch(url, {});
+      assert.equal(first.status, 429);
+      takeDbTransportStats();
+
+      const second = await dbFetch(url, {});
+      assert.equal(second.status, 429);
+      takeDbTransportStats();
+
+      await assert.rejects(() => dbFetch(url, {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch keeps a 403 plus proxy-busy rejection out of the breaker', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1' },
+    async (arn) => {
+      if (arn === PROXY_US) return { status: 403, body: 'Access Denied' };
+      const busy = new Error('proxy concurrency limit');
+      busy.name = 'TooManyRequestsException';
+      throw busy;
+    },
+    async () => {
+      await assert.rejects(
+        () => dbFetch('https://app.services-bahn.de/mob/test-403-busy', {}),
+        (error: unknown) => error instanceof DbProxyBusyError
+      );
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 1);
+      assert.equal(stats.proxyBusy, 1);
+      assert.equal(stats.breakerOpened, 0);
+      assert.equal(stats.breakerMixed, 0);
+    }
+  );
+});
+
+test('proxyFetch classifies 403 plus 5xx threshold open as mixed', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_THRESHOLD: '1' },
+    async (arn) => (arn === PROXY_US ? { status: 403, body: 'Access Denied' } : { status: 500, body: 'boom' }),
+    async () => {
+      await assert.rejects(() => dbFetch('https://app.services-bahn.de/mob/test-403-500', {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 1);
+      assert.equal(stats.directFailed, 1);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch classifies an all-regions-cooling open as mixed', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_THRESHOLD: '99', DB_REGION_COOLDOWN_MS: '60000' },
+    async () => {
+      throw new Error('socket hang up');
+    },
+    async () => {
+      const url = 'https://app.services-bahn.de/mob/test-cooling';
+      await assert.rejects(
+        () => dbFetch(url, {}),
+        (error: unknown) => error instanceof Error && !(error instanceof DbThrottledError)
+      );
+      const first = takeDbTransportStats();
+      assert.equal(first.directFailed, 2);
+      assert.equal(first.breakerOpened, 0);
+      assert.equal(first.breakerMixed, 0);
+
+      await assert.rejects(() => dbFetch(url, {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch classifies a fresh 403 plus a region cooling from a timeout as mixed', async () => {
+  let first = true;
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_THRESHOLD: '99', DB_REGION_COOLDOWN_MS: '60000' },
+    async (arn) => {
+      if (first) {
+        if (arn === PROXY_US) throw new Error('socket hang up');
+        return { status: 200, body: '{"ok":true}' };
+      }
+      return { status: 403, body: 'Access Denied' };
+    },
+    async () => {
+      const url = 'https://app.services-bahn.de/mob/test-cooling-plus-403';
+      const response = await dbFetch(url, {});
+      assert.equal(response.status, 200);
+      first = false;
+      const initial = takeDbTransportStats();
+      assert.equal(initial.directFailed, 1);
+      assert.equal(initial.directOk, 1);
+      assert.equal(initial.breakerOpened, 0);
+
+      await assert.rejects(() => dbFetch(url, {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 1);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch classifies a proxy-reported throttling error as mixed', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1' },
+    async () => {
+      throw new DbThrottledError();
+    },
+    async () => {
+      await assert.rejects(() => dbFetch('https://app.services-bahn.de/mob/test-proxy-throttle', {}), DbThrottledError);
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 2);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch classifies a confirmed open followed by a timeout on a later request', async () => {
+  let confirmed = true;
+  await withMockProxy(
+    {
+      DB_MAX_ATTEMPTS: '1',
+      DB_BREAKER_COOLDOWN_MS: '1',
+      DB_BREAKER_THRESHOLD: '1',
+      DB_REGION_COOLDOWN_MS: '60000',
+    },
+    async () => {
+      if (confirmed) return { status: 403, body: 'Access Denied' };
+      throw new Error('socket hang up');
+    },
+    async () => {
+      await assert.rejects(
+        () => dbFetch('https://app.services-bahn.de/mob/test-confirmed-then-timeout-1', {}),
+        DbThrottledError
+      );
+      const first = takeDbTransportStats();
+      assert.equal(first.breakerOpened, 1);
+      assert.equal(first.breakerMixed, 0);
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      confirmed = false;
+      await assert.rejects(
+        () => dbFetch('https://app.services-bahn.de/mob/test-confirmed-then-timeout-2', {}),
+        DbThrottledError
+      );
+      const stats = takeDbTransportStats();
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch maps a proxy FunctionError with OPS_BLOCKED to a mixed open', async () => {
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1' },
+    async () => ({ functionError: 'Unhandled', errorMessage: '452 OPS_BLOCKED' }),
+    async () => {
+      await assert.rejects(
+        () => dbFetch('https://app.services-bahn.de/mob/test-proxy-function-error', {}),
+        DbThrottledError
+      );
+      const stats = takeDbTransportStats();
+      assert.equal(stats.blocks, 2);
+      assert.equal(stats.breakerOpened, 1);
+      assert.equal(stats.breakerMixed, 1);
+    }
+  );
+});
+
+test('proxyFetch resets the confirmed/mixed counters after a recovery', async () => {
+  let healthy = false;
+  await withMockProxy(
+    { DB_MAX_ATTEMPTS: '1', DB_BREAKER_COOLDOWN_MS: '1', DB_REGION_COOLDOWN_MS: '60000' },
+    async () => (healthy ? { status: 200, body: '{"ok":true}' } : { status: 403, body: 'Access Denied' }),
+    async () => {
+      await assert.rejects(() => dbFetch('https://app.services-bahn.de/mob/test-recovery-1', {}), DbThrottledError);
+      const blockedStats = takeDbTransportStats();
+      assert.equal(blockedStats.breakerOpened, 1);
+      assert.equal(blockedStats.breakerMixed, 0);
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      healthy = true;
+      const response = await dbFetch('https://app.services-bahn.de/mob/test-recovery-2', {});
+      assert.equal(response.status, 200);
+      const recoveredStats = takeDbTransportStats();
+      assert.equal(recoveredStats.directOk, 1);
+      assert.equal(recoveredStats.breakerOpened, 0);
+      assert.equal(recoveredStats.breakerMixed, 0);
     }
   );
 });

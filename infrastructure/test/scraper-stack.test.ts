@@ -3,7 +3,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ScraperStack } from '../lib/scraper-stack';
-import { DB_TLS_PROFILES, POLLER_DB_GAP_MS, SCRAPER_CONFIG, SILVER_CONFIG } from '../lib/config';
+import { DB_TLS_PROFILES, METRIC_NAMESPACE, POLLER_DB_GAP_MS, SCRAPER_CONFIG, SILVER_CONFIG } from '../lib/config';
 
 // The stack bundles the pre-built scraper output as Lambda assets. The CDK tests
 // do not need real bundles, only that the (gitignored) directories exist.
@@ -77,7 +77,16 @@ describe('ScraperStack', () => {
     });
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       AlarmName: 'TPM-Scraper-PollerThrottledByDb',
+      MetricName: 'PollerThrottled',
+      Namespace: METRIC_NAMESPACE,
+      Period: 900,
+      Statistic: 'Sum',
+      ComparisonOperator: 'GreaterThanThreshold',
+      TreatMissingData: 'notBreaching',
       Threshold: 0,
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 3,
+      AlarmDescription: Match.stringLikeRegexp('three consecutive 15-minute periods'),
     });
     const throttledFilters = Object.values(template.findResources('AWS::Logs::MetricFilter')).filter(
       (filter) => filter.Properties.MetricTransformations?.[0]?.MetricName === 'PollerThrottled'
