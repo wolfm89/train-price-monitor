@@ -58,7 +58,7 @@ Shared by the backend and scraper.
 | `DB_MAX_IN_FLIGHT`              | Backend + scraper | `2`                                                                                                   | CDK / developer | Concurrent DB requests.                                                                                      |
 | `DB_MAX_ATTEMPTS`               | Backend + scraper | `2`; API `1`                                                                                          | CDK / developer | Direct/proxy attempts per request.                                                                           |
 | `DB_RETRY_BACKOFF_MS`           | Backend + scraper | `3000`                                                                                                | developer       | Pause before a retry, multiplied by the attempt number.                                                      |
-| `DB_REQUEST_TIMEOUT_MS`         | Backend + scraper | `20000`; API `9000`; proxy `15000`                                                                    | CDK / developer | Per-attempt timeout; in proxy mode bounds the caller's Lambda invoke and is a ceiling for the inner request. |
+| `DB_REQUEST_TIMEOUT_MS`         | Backend + scraper | `20000`; API `9000`; proxy `12000`                                                                    | CDK / developer | Per-attempt timeout; in proxy mode bounds the caller's Lambda invoke and is a ceiling for the inner request. |
 | `DB_BREAKER_THRESHOLD`          | Backend + scraper | `3`                                                                                                   | developer       | Consecutive failed requests that open the circuit breaker.                                                   |
 | `DB_BREAKER_COOLDOWN_MS`        | Backend + scraper | `180000`                                                                                              | developer       | How long the breaker stays open.                                                                             |
 | `DB_TOTAL_BUDGET_MS`            | Backend + scraper | API `24000`, refresher `110000`, poller `45000`, proxy `15000`                                        | CDK             | Wall-clock budget for one request, including region retries.                                                 |
@@ -79,7 +79,7 @@ deadline; the transport reserves 1 s for proxy startup and serialization, so the
 ceiling and `DB_TOTAL_BUDGET_MS` is the total ceiling for one invocation. The handler takes the
 minimum of each stack ceiling and the caller's remaining budget, keeps the per-attempt timeout at or
 below the total, and hard-caps both at 16 s inside the 20 s Lambda timeout. The deployed proxy uses
-15 s for both ceilings.
+12 s per attempt and 15 s total.
 
 The direct path is Node `https` with a browser-like ClientHello. In production the backend and poller
 use the `DbProxyStack` Lambdas, one per region; local development and a region with an accepted

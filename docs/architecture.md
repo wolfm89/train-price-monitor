@@ -228,8 +228,8 @@ poller and backend invoke them with `lambda:InvokeFunction` through `DB_PROXY_FU
 tries the healthiest region first, fails over on a refusal, retries a `429` with backoff and
 skips a refused region for two minutes. Each proxy is bounded at 20 s (below the API's 29 s cap).
 The handler treats its stack budgets as ceilings, applies the caller's remaining budget, keeps the
-per-attempt timeout at or below the total, and hard-caps both at 16 s; the deployed proxy is 15 s
-for both. It logs one path-only JSON line per invocation with status, duration, resolved budgets,
+per-attempt timeout at or below the total, and hard-caps both at 16 s; the deployed proxy is 12 s
+per attempt and 15 s total. It logs one path-only JSON line per invocation with status, duration, resolved budgets,
 profile, rotation count and timeout state; the response body is gzipped to keep cross-region traffic
 small. This is a different AWS egress, not a vendor proxy: no VPC, NAT, alarm
 or fixed cost.
