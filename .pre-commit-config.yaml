@@ -23,12 +23,12 @@ repos:
         args: ['--allow-missing-credentials']
 
   - repo: https://github.com/34j/mirrors-prettier
-    rev: 'v3.10.1'
+    rev: 'v3.10.2'
     hooks:
       - id: prettier
 
   - repo: https://github.com/pre-commit/mirrors-eslint
-    rev: 'v10.15.0'
+    rev: 'v10.16.0'
     hooks:
       - id: eslint
         types: [file]
@@ -45,7 +45,7 @@ repos:
   # analytics/ is the only Python module. ruff replaces both eslint and prettier there. The hooks
   # are not path-filtered: a stray .py outside analytics/ should be caught, not silently skipped.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 'v0.17.5'
+    rev: 'v0.17.6'
     hooks:
       - id: ruff
         args: ['--fix']
@@ -89,7 +89,7 @@ repos:
         <<: *typecheck
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: '0.13.8'
+    rev: '0.13.13'
     hooks:
       - id: uv-lock
         args: ['--directory', 'analytics', '--check']
