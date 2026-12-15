@@ -76,15 +76,9 @@ export class ScraperStack extends cdk.Stack {
       enforceSSL: true,
       encryption: s3.BucketEncryption.S3_MANAGED,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
+      // Keep the bucket in S3 Standard: the weekly silver build re-reads all
+      // bronze, so colder tiers cost more in retrieval than they save.
       lifecycleRules: [
-        {
-          transitions: [
-            {
-              storageClass: s3.StorageClass.INFREQUENT_ACCESS,
-              transitionAfter: cdk.Duration.days(90),
-            },
-          ],
-        },
         {
           // The analytics publisher uploads ~60 MB parquet files in multipart chunks.
           // A killed invocation leaves parts that bill forever; one day is far longer

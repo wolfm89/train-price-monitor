@@ -185,6 +185,20 @@ fields @timestamp, durationMs, endpointPath, usedProfile
 3. Tune thresholds only with evidence from several weekly reports; the current baseline is in
    [analytics/README.md](../analytics/README.md).
 
+### S3 storage class
+
+The scraper bucket uses **S3 Standard** with no lifecycle transition; the weekly silver build
+re-reads all bronze, so colder tiers cost more in retrieval than they save on storage. Copy
+Standard-IA objects back to Standard in place:
+
+1. Preview: `AWS_PROFILE=<profile> scripts/move-scraper-ia-to-standard.sh`
+2. Apply: `AWS_PROFILE=<profile> scripts/move-scraper-ia-to-standard.sh --apply`
+
+The script requires AWS CLI v2, `jq` and `s3:ListBucket`/`s3:GetObject`/`s3:PutObject` on the
+bucket, refuses `--apply` while a lifecycle transition exists, and exits non-zero if any Standard-IA
+objects remain. Confirm `Remaining Standard-IA objects: 0`; the dashboard's Standard-IA storage
+drops to zero within a day.
+
 ### SES bounces or complaints
 
 1. Check the SES metrics and the notification block on the app dashboard.
