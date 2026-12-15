@@ -176,7 +176,7 @@ The schedule can be paused with `CDK_SCRAPER_PAUSED=1`; the compactor stays enab
 | Resource          | Details                                                      |
 | ----------------- | ------------------------------------------------------------ |
 | DynamoDB table    | `ScraperSchedule` — provisioned (5 RCU / 5 WCU), TTL enabled |
-| S3 bucket         | Parquet price data, transitions to IA after 90 days          |
+| S3 bucket         | Parquet price data, S3 Standard                              |
 | Poller Lambda     | Docker image (x86_64, 384 MB, 300s timeout)                  |
 | Hydrator Lambda   | Node.js 24 (ARM64, 128 MB, 15 min timeout)                   |
 | Compactor Lambda  | Node.js 24 (ARM64, 1536 MB, 300s timeout)                    |

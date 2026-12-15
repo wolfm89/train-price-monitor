@@ -123,8 +123,9 @@ schedule.
    the build.
 
 The Lambda has 10,240 MB memory, 900 s timeout, 10,240 MB ephemeral storage, no VPC and reserved
-concurrency 1. It reads bronze and writes silver in the shared scraper bucket. Reports are kept
-indefinitely; builds keep the newest two. The quality report and thresholds are documented in
+concurrency 1. It reads bronze and writes silver in the shared scraper bucket, which stays in S3
+Standard because the weekly build re-reads all bronze. Reports are kept indefinitely; builds keep
+the newest two. The quality report and thresholds are documented in
 [analytics/README.md](../analytics/README.md) and [operations.md](operations.md).
 
 ### Source eras

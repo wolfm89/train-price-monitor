@@ -160,6 +160,15 @@ describe('ScraperStack', () => {
     });
   });
 
+  test('keeps scraper data in S3 Standard', () => {
+    const template = synth();
+    const buckets = Object.values(template.findResources('AWS::S3::Bucket'));
+    expect(buckets).toHaveLength(1);
+    const rules: Array<{ Transitions?: unknown }> = buckets[0].Properties.LifecycleConfiguration?.Rules ?? [];
+    expect(rules).toHaveLength(1);
+    expect(rules.every((rule) => rule.Transitions === undefined)).toBe(true);
+  });
+
   test('hydrator receives the shared lookahead and seed window', () => {
     const template = synth();
     template.hasResourceProperties('AWS::Lambda::Function', {
